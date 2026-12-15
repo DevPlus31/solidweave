@@ -19,10 +19,10 @@ reloads it.*
 
 | Crate | What it is |
 |---|---|
-| `mini_brep` | B-rep kernel: planes, cylinders, cones, spheres, tori; extrude, revolve, and booleans of planar solids; through-holes; exact volume and area; validation. |
+| `mini_brep` | B-rep kernel: planes, cylinders, cones, spheres, tori; extrude, revolve (whole or part turns), and booleans at any angle, such as slanted holes and crossing pipes; exact volume and area; validation. |
 | `node_graph` | Grasshopper-style dataflow graph. Every edit goes through one command API, which is also the AI's interface; `Graph::check` reports what the graph makes and what is wrong. |
-| `usd_brep` | Reads, writes and validates BrepArray `.usda` files. |
-| `cad_app` | Desktop editor (egui): node canvas, live 3D preview, AI assistant, save/open, undo/redo, export to `.usda` and `.stl`, examples. |
+| `usd_brep` | Reads, writes and validates BrepArray files, text (`.usda`) and binary (`.usdc`). |
+| `cad_app` | Desktop editor (egui): node canvas, live 3D preview, AI assistant, save/open, undo/redo, export to `.usda`, `.usdc` and `.stl`, examples. |
 
 Only `cad_app` has external dependencies (eframe/egui, egui-snarl, rfd, and
 ureq and serde_json for the AI assistant); the other three use the standard
@@ -47,7 +47,7 @@ cargo run -p cad_app        # the editor; opens on the machined-block example
 cargo test --workspace      # every test
 ```
 
-File → Examples has two more parts. Drag a slider and the part updates.
+File → Examples has three more parts. Drag a slider and the part updates.
 
 To use the AI assistant, set `ANTHROPIC_API_KEY` to your Anthropic API key
 before starting the editor, then describe a part or a change in the panel on
@@ -65,7 +65,10 @@ been tested with recorded replies, not yet measured on many real prompts.
 `claude mcp add solidweave -- cargo run -q -p cad_app --bin solidweave-mcp`
 (run from the repository). Ask for a part saved to a `.swv` file, and open
 that file in the editor: it reloads on every change, so you can watch the
-part being built and adjust the sliders yourself.
+part being built and adjust the sliders yourself. The editor saves each
+change to an open file as you make it (File → Autosave turns this off). If you
+change the part while the AI is working, its next edit is refused and it is
+told what you changed, so it does not overwrite you.
 
 See `00_PROJECT_OVERVIEW.md` for the architecture, verified results and
 roadmap.
@@ -78,14 +81,16 @@ endorsed by NVIDIA.
 
 - **File format:** `usd_brep` implements NVIDIA's BrepArray schema exactly,
   so files work in NVIDIA's tools. The Rust code is written from the schema.
-- **Validator:** modelled on NVIDIA's `brep_validator.py` (same checks and
-  `BA_xxx` codes), reimplemented in Rust. It agrees with NVIDIA's validator on
-  132 of 132 of NVIDIA's sample files.
+- **Validator:** modelled on NVIDIA's `brep_validator.py` (same `BA_xxx`
+  codes), reimplemented in Rust. It agrees with NVIDIA's validator on 132 of
+  132 of NVIDIA's sample files, and on 24 files made to break the rules that
+  those do not.
 - **Kernel, graph and editor:** our own designs. Our exported solids load
-  into NVIDIA's SMLib kernel as valid solids with matching volumes and pass
-  SMLib's full geometry checks (17 of 17), and our booleans give the same
-  results as SMLib's (6 of 6). That is how we check correctness. No SMLib
-  code is included.
+  into NVIDIA's SMLib kernel as valid solids with matching volumes (all 32
+  demo solids and 1200 files of random ones) and pass SMLib's full geometry
+  checks (all demos, 1198 of the 1200 random files), and our booleans give the
+  same volumes as SMLib's (39 of 39, 33 of them with curved faces). That is how we
+  check correctness. No SMLib code is included.
 
 Future features ported from NVIDIA's code follow one rule: their code is the
 specification and the reference to test against, and the Rust version is

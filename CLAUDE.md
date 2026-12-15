@@ -28,8 +28,8 @@ verified results, BrepArray format facts and the roadmap.
 - `cargo test --workspace` runs everything, including tests against NVIDIA's
   sample files in `usd_brep/tests/fixtures/` (Apache-2.0, see NOTICE.md).
 - Examples: `kernel_demo` and `boolean_cases` (mini_brep), `graph_demo`
-  (node_graph), `demo`, `validate_files`, `read_files`, `roundtrip`
-  (usd_brep). Example names must stay unique across the workspace, or their
+  (node_graph), `demo`, `validate_files`, `read_files`, `roundtrip`, `import_files`,
+  `usdc_files` (usd_brep). Example names must stay unique across the workspace, or their
   binaries overwrite each other in `target/`.
 
 ## Checking against NVIDIA
@@ -50,6 +50,9 @@ geometry, export with `cargo run -p usd_brep --example demo -- DIR` (and
   - `cargo run -q -p mini_brep --example boolean_cases > cases.json`, then
     `python3 smlib_boolean.py C:\Users\Mustapha\nvb cases.json`: our booleans
     vs SMLib's.
+  - `python3 smlib_export.py C:\Users\Mustapha\nvb DIR`, then
+    `cargo run -q -p usd_brep --example import_files -- DIR`: our importer on
+    solids SMLib wrote, against exact volumes and areas.
   - `nvb\_build\windows-x86_64\release\brep_geometry_validator.exe --level 2
     --no-healer FILE.usda…`: SMLib's full geometry checks. Put that folder
     and its `extraLibs` on PATH and set `OMNISOLID_PLUGIN_PATH` to
@@ -59,6 +62,16 @@ geometry, export with `cargo run -p usd_brep --example demo -- DIR` (and
     The checkout must be at a short path: from a long one, cl.exe's `/MP`
     child command lines pass 32k characters (errors C1083 '' and D8040), and
     `subst` does not help because the build tool resolves real paths.
+- **Validator rules NVIDIA's files do not break:**
+  `BROKEN_FILES_DIR=DIR cargo test -p usd_brep --test broken_files`, then
+  `python broken_files.py C:\Users\Mustapha\nvb DIR`.
+- **Binary files:** build the example `usdc_files`, then
+  `python usdc_exchange.py target/debug/examples/usdc_files.exe FILE.usda…`
+  (needs `usd-core`) exchanges `.usdc` files with OpenUSD both ways.
+- NVIDIA's Python validator wrongly reports BA_365 on prims with several Breps
+  and NURBS edges; `00_PROJECT_OVERVIEW.md` says why.
+- After changing `mini_brep`'s booleans, run the random test on new numbers:
+  `CURVED_FIRST=… CURVED_CASES=20000 cargo test --release -p mini_brep random_results`.
 - If `OMNISOLID_PLUGIN_PATH` is set wrongly, SMLib imports fail with
   SM_ERR (1001) for every file; unset it and the scripts set it themselves.
 

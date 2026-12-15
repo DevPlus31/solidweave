@@ -1,7 +1,8 @@
 //! The graph: nodes + wires, with incremental, cached evaluation.
 //!
 //! Every edit (UI, script or AI) goes through these few methods:
-//!   add_node · connect · disconnect · set_number · set_state · remove_node · set_kernel
+//!   add_node · connect · disconnect · set_number · set_state · set_label ·
+//!   remove_node · set_kernel
 //! An AI reaches them through `command::Command`, which names ports instead
 //! of numbering them and explains every refusal.
 
@@ -26,6 +27,8 @@ pub struct Wire {
 
 pub struct Node {
     pub ty: Box<dyn NodeType>,
+    /// What the user or an AI calls this node ("board width"), if anything.
+    label: Option<String>,
     /// Cached output lists, valid while `dirty` is false.
     pub outputs: Vec<Data>,
     pub error: Option<String>,
@@ -73,7 +76,7 @@ impl Graph {
     }
 
     pub fn add_node(&mut self, ty: Box<dyn NodeType>) -> NodeId {
-        self.nodes.push(Some(Node { ty, outputs: Vec::new(), error: None, dirty: true }));
+        self.nodes.push(Some(Node { ty, label: None, outputs: Vec::new(), error: None, dirty: true }));
         NodeId(self.nodes.len() - 1)
     }
 
@@ -86,7 +89,7 @@ impl Graph {
         if self.nodes.len() <= id.0 {
             self.nodes.resize_with(id.0 + 1, || None);
         }
-        self.nodes[id.0] = Some(Node { ty, outputs: Vec::new(), error: None, dirty: true });
+        self.nodes[id.0] = Some(Node { ty, label: None, outputs: Vec::new(), error: None, dirty: true });
         Ok(())
     }
 
@@ -145,7 +148,30 @@ impl Graph {
         Ok(())
     }
 
+    /// Names a node, so that a reader can tell one Slider from another; an
+    /// empty name removes it. Names are only for reading: wires use ids, two
+    /// nodes may share a name, and nothing recomputes.
+    pub fn set_label(&mut self, id: NodeId, label: &str) -> Result<(), String> {
+        const MAX_CHARS: usize = 60;
+        let node = self.nodes.get_mut(id.0).and_then(Option::as_mut).ok_or_else(|| format!("no node n{}", id.0))?;
+        let label = label.trim();
+        // The text form quotes names and starts comments with '#'.
+        if label.chars().any(|c| matches!(c, '"' | '#') || c.is_control()) {
+            return Err("a name cannot contain \", # or a line break".into());
+        }
+        if label.chars().count() > MAX_CHARS {
+            return Err(format!("a name can have at most {MAX_CHARS} characters"));
+        }
+        node.label = (!label.is_empty()).then(|| label.to_string());
+        Ok(())
+    }
+
     // ─────────────────────── Evaluation ────────────────────────
+
+    /// Whether an edit since the last `evaluate` left something to recompute.
+    pub fn is_stale(&self) -> bool {
+        self.nodes.iter().flatten().any(|n| n.dirty)
+    }
 
     /// Recompute dirty nodes in dependency order. Errors stay local to the
     /// failing node; its downstream nodes receive empty data (like Grasshopper's
@@ -217,6 +243,11 @@ impl Graph {
         Some(self.nodes.get(id.0)?.as_ref()?.ty.as_ref())
     }
 
+    /// The node's name, if it was given one.
+    pub fn label(&self, id: NodeId) -> Option<&str> {
+        self.nodes.get(id.0)?.as_ref()?.label.as_deref()
+    }
+
     pub fn wires(&self) -> &[Wire] {
         &self.wires
     }
@@ -264,7 +295,8 @@ impl Graph {
                 };
                 format!("{}={src}", spec.name)
             }).collect();
-            let args = node.ty.state().into_iter().chain(args).collect::<Vec<_>>().join(", ");
+            let name = node.label.as_ref().map(|l| format!("name=\"{l}\""));
+            let args = name.into_iter().chain(node.ty.state()).chain(args).collect::<Vec<_>>().join(", ");
             let _ = write!(s, "n{} = {}({args})", id.0, node.ty.name());
             if let Some(e) = &node.error {
                 let _ = write!(s, "   # ERROR: {e}");

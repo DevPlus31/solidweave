@@ -29,6 +29,8 @@ pub enum Command {
     Disconnect { node: NodeId, input: String },
     /// Sets a Slider's value and, if given, its (min, max) range first.
     SetSlider { node: NodeId, value: f64, range: Option<(f64, f64)> },
+    /// Names a node for its readers; an empty name removes it.
+    SetName { node: NodeId, name: String },
 }
 
 impl Graph {
@@ -82,7 +84,16 @@ impl Graph {
                     self.set_state(*node, "range", &format!("{lo}..{hi}"))?;
                 }
                 self.set_number(*node, *value)?;
-                Ok(format!("n{} = Slider(value={value}, range={lo}..{hi})", node.0))
+                let name = self.label(*node).map_or(String::new(), |l| format!("name=\"{l}\", "));
+                Ok(format!("n{} = Slider({name}value={value}, range={lo}..{hi})", node.0))
+            }
+            Command::SetName { node, name } => {
+                self.type_of(*node)?;
+                self.set_label(*node, name)?;
+                Ok(match self.label(*node) {
+                    Some(l) => format!("n{} is now named \"{l}\"", node.0),
+                    None => format!("n{} has no name now", node.0),
+                })
             }
         }
     }
@@ -93,7 +104,7 @@ impl Graph {
         let mut report = Report::default();
         for id in self.node_ids() {
             let ty = self.node_type(id).expect("live node");
-            let at = format!("n{} {}", id.0, ty.name());
+            let at = self.title(id);
             // A node downstream of a failure only says "upstream failed";
             // the failure itself is reported where it happens.
             if let Some(e) = self.error(id).filter(|e| !e.starts_with("upstream")) {
@@ -111,12 +122,12 @@ impl Graph {
             }
         }
         for (id, solid) in self.result_solids() {
-            let name = self.node_type(id).expect("live node").name();
-            report.results.push(format!("n{} {name}: {}", id.0, describe_solid(solid.as_ref())));
+            let at = self.title(id);
+            report.results.push(format!("{at}: {}", describe_solid(solid.as_ref())));
             // The exchange form must pass NVIDIA's rules (BA_xxx codes).
             let brep = solid.to_brep_array("Solid");
             for issue in usd_brep::validate(&brep).into_iter().filter(|i| i.severity == usd_brep::Severity::Failure) {
-                report.problems.push(format!("n{} {name}: BrepArray check {issue}", id.0));
+                report.problems.push(format!("{at}: BrepArray check {issue}"));
             }
         }
         if report.results.is_empty() {
@@ -146,6 +157,12 @@ impl Graph {
             }
         }
         Ok(s)
+    }
+
+    /// How reports call a live node: `n4 Extrude`, or `n4 Extrude "hull"`.
+    fn title(&self, id: NodeId) -> String {
+        let ty = self.node_type(id).expect("live node").name();
+        self.label(id).map_or_else(|| format!("n{} {ty}", id.0), |l| format!("n{} {ty} \"{l}\"", id.0))
     }
 
     fn type_of(&self, id: NodeId) -> Result<&dyn NodeType, String> {
@@ -317,6 +334,29 @@ mod tests {
             report.results,
             [format!("n{} Extrude: solid, volume 800, area 640, box (0, 0, 0) to (20, 10, 4), 8 vertices, 12 edges, 6 faces", ext.0)]
         );
+    }
+
+    #[test]
+    fn names_show_in_replies_and_reports() {
+        let (mut g, [rect, ext, h]) = block();
+        let name = |g: &mut Graph, node, name: &str| g.apply(&Command::SetName { node, name: name.into() });
+        assert_eq!(name(&mut g, ext, "base plate"), Ok(format!("n{} is now named \"base plate\"", ext.0)));
+        name(&mut g, h, "thickness").unwrap();
+        assert_eq!(set(&mut g, h, 5.0, None), Ok(format!("n{} = Slider(name=\"thickness\", value=5, range=0..10)", h.0)));
+        let report = g.check();
+        assert!(report.results[0].starts_with(&format!("n{} Extrude \"base plate\": solid, volume 1000,", ext.0)), "{report}");
+        // Problems use it too.
+        name(&mut g, rect, "outline").unwrap();
+        let w = add(&mut g, "Slider");
+        set(&mut g, w, 0.0, None).unwrap();
+        wire(&mut g, w, "N", rect, "x").unwrap();
+        assert!(g.check().problems[0].starts_with(&format!("n{} Rectangle \"outline\": ", rect.0)));
+        assert_eq!(name(&mut g, ext, ""), Ok(format!("n{} has no name now", ext.0)));
+        // A refused name leaves the old one.
+        assert!(name(&mut g, h, "a # b").unwrap_err().contains("cannot contain"));
+        assert!(name(&mut g, h, &"x".repeat(61)).unwrap_err().contains("at most 60"));
+        assert_eq!(g.label(h), Some("thickness"));
+        assert!(name(&mut g, NodeId(99), "x").unwrap_err().contains("there is no node n99"));
     }
 
     #[test]

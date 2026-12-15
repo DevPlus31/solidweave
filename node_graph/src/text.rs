@@ -5,7 +5,7 @@
 //! One node per line, in any order:
 //!
 //! ```text
-//! n0 = Slider(value=40, range=0..100)
+//! n0 = Slider(name="plate width", value=40, range=0..100)
 //! n2 = Rectangle(x=n0.N, y=5)
 //! n4 = Extrude(profile=n2.R, height=n3.N)   # ERROR: anything after # is ignored
 //! ```
@@ -14,7 +14,8 @@
 //! value, or `∅` for inputs without one), or omitted. Other constants are
 //! refused: numbers come from Sliders, so they stay editable. Leading
 //! `key=value` items that are not inputs set the node's state, such as a
-//! Slider's value and range. Node ids are kept as written.
+//! Slider's value and range. Any node may have a `name` in double quotes,
+//! which only helps the reader: wires use ids. Node ids are kept as written.
 
 use crate::graph::{Graph, NodeId};
 use crate::nodes::create;
@@ -39,8 +40,16 @@ fn parse_line(number: usize, line: &str) -> Result<Option<Line<'_>>, String> {
     let rhs = rhs.trim();
     let open = rhs.find('(').ok_or_else(|| err("expected '('"))?;
     let body = rhs[open + 1..].strip_suffix(')').ok_or_else(|| err("expected ')' at the end"))?;
+    if body.matches('"').count() % 2 == 1 {
+        return Err(err("a name is missing its closing quote"));
+    }
+    // A comma inside a quoted name does not end the item.
+    let mut quoted = false;
     let args = body
-        .split(',')
+        .split(|c| {
+            quoted ^= c == '"';
+            c == ',' && !quoted
+        })
         .map(str::trim)
         .filter(|a| !a.is_empty())
         .map(|a| a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).ok_or_else(|| err(&format!("'{a}' is not key=value"))))
@@ -64,7 +73,12 @@ impl Graph {
         for l in &lines {
             let mut ty = create(l.name).ok_or_else(|| format!("line {}: unknown node '{}'", l.number, l.name))?;
             let inputs = ty.inputs();
+            let mut label = "";
             for &(key, value) in &l.args {
+                if key == "name" {
+                    label = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
+                    continue;
+                }
                 let Some((port, spec)) = inputs.iter().enumerate().find(|(_, p)| p.name == key) else {
                     ty.set_state(key, value).map_err(|e| format!("line {}: {e}", l.number))?;
                     continue;
@@ -82,7 +96,7 @@ impl Graph {
                     ));
                 }
             }
-            g.place_node(l.id, ty).map_err(|e| format!("line {}: {e}", l.number))?;
+            g.place_node(l.id, ty).and_then(|()| g.set_label(l.id, label)).map_err(|e| format!("line {}: {e}", l.number))?;
         }
         for (number, from, output, to, port) in wires {
             let outputs = g.node_type(from).ok_or_else(|| format!("line {number}: no node n{}", from.0))?.outputs();
@@ -147,6 +161,24 @@ mod tests {
     }
 
     #[test]
+    fn names_survive_the_round_trip() {
+        let text = "n0 = Slider(name=\"width, outer (mm) = x\", value=3, range=0..10)\nn1 = Rectangle(name=\"plate\", x=n0.N, y=5)\n";
+        let mut g = Graph::from_text(text).unwrap();
+        assert_eq!(g.label(NodeId(0)), Some("width, outer (mm) = x"));
+        assert_eq!(g.to_text(), text);
+        // Naming recomputes nothing, and an empty name removes it.
+        g.evaluate();
+        g.set_label(NodeId(1), " base ").unwrap();
+        assert_eq!(g.label(NodeId(1)), Some("base"));
+        g.set_label(NodeId(1), "").unwrap();
+        g.evaluate();
+        assert_eq!(g.last_solve_count, 0);
+        assert!(g.to_text().ends_with("n1 = Rectangle(x=n0.N, y=5)\n"));
+        // Quotes may be left out when there is no comma.
+        assert_eq!(Graph::from_text("n0 = Circle(name=hole)").unwrap().label(NodeId(0)), Some("hole"));
+    }
+
+    #[test]
     fn errors_name_the_line() {
         let cases = [
             ("n0 = Teleport()", "line 1: unknown node 'Teleport'"),
@@ -155,6 +187,8 @@ mod tests {
             ("n0 = Rectangle(x=12)", "constant inputs are not supported"),
             ("n0 = Slider(colour=red)", "line 1: Slider has no setting 'colour'"),
             ("n0 = Rectangle()\nn0 = Circle()", "line 2: n0 is defined twice"),
+            ("n0 = Circle(name=\"hole)", "line 1: a name is missing its closing quote"),
+            ("n0 = Circle(name=a\"b\"c)", "line 1: a name cannot contain"),
             ("rectangle please", "line 1: expected 'n<id> = Node(...)'"),
         ];
         for (text, expected) in cases {

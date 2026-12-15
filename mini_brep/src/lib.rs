@@ -18,6 +18,7 @@
 //! Topology lives in flat arenas (Vec) addressed by typed ids, which avoids
 //! Rc<RefCell<..>> graphs and keeps the structure easy to serialize and copy.
 
+mod parallel;
 mod boolean;
 mod curved;
 mod shells;
@@ -1822,12 +1823,17 @@ impl Brep {
     /// Enclosed volume: in closed form for planes, cylinders and cones with
     /// simple outlines, else to rounding by numerical integration.
     pub fn volume(&self) -> f64 {
-        self.faces.iter().map(|f| self.face_area_volume(f).1).sum()
+        parallel::par_map(&self.faces, self.integrated_faces(), |_, f| self.face_area_volume(f).1).into_iter().sum()
     }
 
     /// Total face area, to the same accuracy as `volume`.
     pub fn surface_area(&self) -> f64 {
-        self.faces.iter().map(|f| self.face_area_volume(f).0).sum()
+        parallel::par_map(&self.faces, self.integrated_faces(), |_, f| self.face_area_volume(f).0).into_iter().sum()
+    }
+
+    /// How many faces need numerical integration, which is slow.
+    fn integrated_faces(&self) -> usize {
+        self.faces.iter().filter(|f| f.uv_rect.is_none() && !matches!(f.surface, Surface::Plane { .. })).count()
     }
 
     /// Exact axis-aligned bounding box (lo, hi), or None if there are no

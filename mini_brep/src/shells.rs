@@ -57,6 +57,9 @@ impl Brep {
 
     /// (separate pieces, enclosed hollows)
     pub fn piece_counts(&self) -> (usize, usize) {
+        if self.shells.len() == 1 {
+            return (1, 0);
+        }
         let pieces = self.piece_shells();
         (pieces.len(), self.shells.len() - pieces.len())
     }

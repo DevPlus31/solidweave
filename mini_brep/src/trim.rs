@@ -712,6 +712,17 @@ pub(crate) fn unroll(s: &Surface, ccw: bool, arcs: &[Arc]) -> Option<Vec<Strand>
     (0..2).all(|k| !turns[k] || (back[k] - first[k]).abs() < 1.0).then_some(out)
 }
 
+/// How fast a point of the surface moves when v changes at unit speed.
+fn v_speed(s: &Surface, v: f64) -> f64 {
+    match s {
+        Surface::Plane { .. } => 1.0,
+        _ => {
+            let (_, drho, _, dh) = s.profile(v);
+            drho.hypot(dh)
+        }
+    }
+}
+
 /// ∮ f(u, v) dv round some unrolled loops, to rounding.
 pub(crate) fn integral<'a, const N: usize>(s: &Surface, strands: impl Iterator<Item = &'a Strand>, f: &dyn Fn(P2) -> [f64; N]) -> [f64; N] {
     const NODES: [(f64, f64); 4] = [
@@ -722,35 +733,50 @@ pub(crate) fn integral<'a, const N: usize>(s: &Surface, strands: impl Iterator<I
     ];
     let mut sum = [0.0; N];
     for c in strands {
-        let part = |k: usize, a: f64, b: f64| -> [f64; N] {
+        // The integral over a stretch, and how large it would be if the curve
+        // ran straight along v there: rounding is in proportion to that.
+        let part = |k: usize, a: f64, b: f64| -> ([f64; N], [f64; N]) {
             let (m, h) = ((a + b) / 2.0, (b - a) / 2.0);
-            let mut out = [0.0; N];
+            let (mut out, mut most) = ([0.0; N], [0.0; N]);
             for (x, w) in NODES {
                 for t in [m - x * h, m + x * h] {
                     let (p, d) = c.curve.point_and_derivative(t);
                     let rate = uv_rate(s, p, d)[1];
-                    let y = f(c.uv_of(s, k, t, p));
+                    let uv = c.uv_of(s, k, t, p);
+                    let (y, speed) = (f(uv), d.length() / v_speed(s, uv[1]));
                     for i in 0..N {
                         out[i] += w * h * rate * y[i];
+                        most[i] += (w * h * speed * y[i]).abs();
                     }
                 }
             }
-            out
+            (out, most)
         };
         for k in 0..c.t.len() - 1 {
-            let whole = part(k, c.t[k], c.t[k + 1]);
-            let mut stack = vec![(c.t[k], c.t[k + 1], whole, 0)];
-            while let Some((a, b, whole, depth)) = stack.pop() {
+            let (whole, _) = part(k, c.t[k], c.t[k + 1]);
+            let mut stack = vec![(c.t[k], c.t[k + 1], whole, f64::INFINITY, 0)];
+            while let Some((a, b, whole, before, depth)) = stack.pop() {
                 let m = (a + b) / 2.0;
-                let (left, right) = (part(k, a, m), part(k, m, b));
-                let near = (0..N).all(|i| (left[i] + right[i] - whole[i]).abs() <= 1e-13 * (whole[i].abs() + left[i].abs() + right[i].abs()) + 1e-16);
+                let ((left, most_left), (right, most_right)) = (part(k, a, m), part(k, m, b));
+                let error = |i: usize| (left[i] + right[i] - whole[i]).abs();
+                let size = |i: usize| whole[i].abs() + left[i].abs() + right[i].abs();
+                let most = |i: usize| most_left[i] + most_right[i];
+                // To rounding, in proportion also to `most`: along a curve of
+                // nearly constant v the parts themselves all but vanish.
+                let exact = (0..N).all(|i| error(i) <= 1e-13 * size(i) + 1e-14 * most(i) + 1e-16);
+                // Halving should divide the error by thousands. When it is
+                // tiny and no longer falls it is noise: where two surfaces
+                // cross at a small angle, points of the curve are uncertain
+                // by more than a rounding.
+                let change = (0..N).map(|i| error(i) / (size(i) + most(i)).max(1e-300)).fold(0.0, f64::max);
+                let near = exact || (change <= 1e-10 && change > 0.1 * before);
                 if near || depth >= 12 {
                     for i in 0..N {
                         sum[i] += left[i] + right[i];
                     }
                 } else {
-                    stack.push((a, m, left, depth + 1));
-                    stack.push((m, b, right, depth + 1));
+                    stack.push((a, m, left, change, depth + 1));
+                    stack.push((m, b, right, change, depth + 1));
                 }
             }
         }

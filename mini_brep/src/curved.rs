@@ -19,6 +19,7 @@
 //! which way such a place should go depends on rounding. The exceptions are
 //! flat, coaxial and parallel surfaces and crossing pipes of one radius.
 
+use crate::parallel::par_map;
 use crate::boolean::{BooleanError, BooleanOp};
 use crate::traced::{Window, crossings};
 use crate::trim::{
@@ -148,6 +149,10 @@ impl Patch {
         Patch::Trimmed { surface, sense, loops, edges }
     }
 
+    fn is_trimmed(&self) -> bool {
+        matches!(self, Patch::Trimmed { .. })
+    }
+
     /// The arcs round it, without seams.
     fn edges(&self, tol: f64) -> Vec<Arc> {
         match self {
@@ -258,13 +263,19 @@ fn patches(b: &Brep) -> Vec<Patch> {
         .collect()
 }
 
-/// Whether two patches might touch. May say yes to patches that only come
-/// close, never no to patches that meet.
-fn may_meet(a: &Patch, b: &Patch, tol: f64) -> bool {
-    let (pa, pb) = (a.samples(), b.samples());
-    let bounds = |p: &[Vec3]| {
+/// An axis-aligned box that a patch lies in for certain.
+#[derive(Debug, Clone, Copy)]
+struct Extent {
+    lo: [f64; 3],
+    hi: [f64; 3],
+    /// How far it reaches beyond the patch's samples.
+    slack: f64,
+}
+
+impl Extent {
+    fn around(samples: &[Vec3], tol: f64) -> Extent {
         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-        for q in p {
+        for q in samples {
             for (k, x) in [q.x, q.y, q.z].into_iter().enumerate() {
                 lo[k] = lo[k].min(x);
                 hi[k] = hi[k].max(x);
@@ -272,12 +283,21 @@ fn may_meet(a: &Patch, b: &Patch, tol: f64) -> bool {
         }
         // Samples fall short of a bulge by a part in a thousand.
         let slack = 0.01 * (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max) + tol;
-        (lo.map(|x| x - slack), hi.map(|x| x + slack), slack)
-    };
-    let ((alo, ahi, aslack), (blo, bhi, bslack)) = (bounds(&pa), bounds(&pb));
-    if (0..3).any(|k| alo[k] > bhi[k] || blo[k] > ahi[k]) {
+        Extent { lo: lo.map(|x| x - slack), hi: hi.map(|x| x + slack), slack }
+    }
+
+    fn meets(&self, other: &Extent) -> bool {
+        (0..3).all(|k| self.lo[k] <= other.hi[k] && other.lo[k] <= self.hi[k])
+    }
+}
+
+/// Whether two patches with the given extents might touch. May say yes to
+/// patches that only come close, never no to patches that meet.
+fn may_meet(a: &Patch, b: &Patch, ea: &Extent, eb: &Extent) -> bool {
+    if !ea.meets(eb) {
         return false;
     }
+    let (pa, pb) = (a.samples(), b.samples());
     // A curved patch that stays on one side of the other's surface. Between
     // samples the distance changes by no more than the way to the nearest.
     let one_side = |x: &Patch, samples: &[Vec3], slack: f64, other: &Patch| {
@@ -290,7 +310,7 @@ fn may_meet(a: &Patch, b: &Patch, tol: f64) -> bool {
         let (s, clear) = (other.surface(), slack + half_cell);
         samples.iter().all(|&p| s.signed_distance(p) > clear) || samples.iter().all(|&p| s.signed_distance(p) < -clear)
     };
-    !one_side(a, &pa, aslack, b) && !one_side(b, &pb, bslack, a)
+    !one_side(a, &pa, ea.slack, b) && !one_side(b, &pb, eb.slack, a)
 }
 
 // ─────────────────────── Surface intersection ───────────────────
@@ -574,12 +594,17 @@ fn plane_meet(plane: &Surface, t: &Surface, tol: f64) -> Meet {
 }
 
 /// Where two patches' surfaces meet, near both patches.
-fn meet_patches(f: &Patch, g: &Patch, size: f64, tol: f64) -> Result<Meet, BooleanError> {
+fn meet_patches(f: &Patch, g: &Patch, ef: &Extent, eg: &Extent, size: f64, tol: f64) -> Result<Meet, BooleanError> {
+    // Surfaces go on for ever and nearly always cross somewhere. Left in, a
+    // crossing far from both patches would have each of them cut for nothing.
+    if !ef.meets(eg) {
+        return Ok(Meet::Apart);
+    }
     let known = meet(&f.surface(), &g.surface(), tol);
     if !matches!(known, Meet::Other) {
         return Ok(known);
     }
-    if !may_meet(f, g, tol) {
+    if !may_meet(f, g, ef, eg) {
         return Ok(Meet::Apart);
     }
     let (wf, wg) = (f.window(), g.window());
@@ -898,7 +923,7 @@ fn cut_flat(patch: &Patch, cuts: &[(Curve, usize)], same: &[usize], other: &[Pat
 
 /// Cuts any patch into cells along any curves; see `cut_flat`. `knots` are
 /// points where cuts cross each other away from the edges of `other`.
-fn cut_any(patch: &Patch, cuts: &[(Curve, usize)], knots: &[Vec3], same: &[usize], other: &[Patch], tol: f64) -> Option<Vec<Patch>> {
+fn cut_any(patch: &Patch, cuts: &[(Curve, usize)], knots: &[Vec3], same: &[usize], other: &[Patch], near: &[bool], tol: f64) -> Option<Vec<Patch>> {
     let (surface, sense) = match patch {
         Patch::Flat { .. } => (patch.surface(), true),
         Patch::Curved { surface, sense, .. } | Patch::Trimmed { surface, sense, .. } => (surface.clone(), *sense),
@@ -910,7 +935,7 @@ fn cut_any(patch: &Patch, cuts: &[(Curve, usize)], knots: &[Vec3], same: &[usize
     for a in &own {
         points.id(a.point(0.0));
         points.id(a.point(1.0));
-        for g in other {
+        for (g, _) in other.iter().zip(near).filter(|(_, near)| **near) {
             for p in pierce(a, &g.surface(), tol) {
                 if g.place(p, 10.0 * tol) != Place::Out {
                     points.id(p);
@@ -919,7 +944,7 @@ fn cut_any(patch: &Patch, cuts: &[(Curve, usize)], knots: &[Vec3], same: &[usize
         }
     }
     let mut cutting: Vec<(Arc, usize, bool)> = cuts.iter().map(|(c, g)| (whole(c, &patch.samples()), *g, false)).collect();
-    for (i, g) in other.iter().enumerate() {
+    for (i, g) in other.iter().enumerate().filter(|(i, _)| near[*i]) {
         for a in g.edges(tol) {
             for p in pierce(&a, &surface, tol).into_iter().chain([a.point(0.0), a.point(1.0)]) {
                 if surface.distance(p) <= tol && patch.place(p, 10.0 * tol) != Place::Out {
@@ -1284,7 +1309,7 @@ fn align_spheres(a: &mut [Patch], b: &[Patch], tol: f64) {
         let (c, r) = (*center, *radius);
         let axes: Vec<Vec3> = b
             .iter()
-            .filter(|g| may_meet(patch, g, tol))
+            .filter(|g| may_meet(patch, g, &Extent::around(&patch.samples(), tol), &Extent::around(&g.samples(), tol)))
             .filter_map(|g| match g.surface() {
                 Surface::Plane { origin, normal } => ((c - origin).dot(normal).abs() < r).then_some(normal),
                 Surface::Sphere { center, axis, .. } => Some(if (center - c).length() > tol { (center - c).normalize() } else { axis }),
@@ -1375,20 +1400,37 @@ fn cut_grid(
     Some(cells.map(|rect| (Patch::Curved { surface: surface.clone(), sense, rect }, grid_points(surface, rect))).collect())
 }
 
+/// Whether an extent is outside the box round all the others.
+fn clear_of_all(e: &Extent, others: &[Extent]) -> bool {
+    let end = |f: fn(f64, f64) -> f64, from: f64, side: fn(&Extent) -> [f64; 3]| {
+        others.iter().map(side).fold([from; 3], |acc, x| [0, 1, 2].map(|k| f(acc[k], x[k])))
+    };
+    let all = Extent { lo: end(f64::min, f64::INFINITY, |e| e.lo), hi: end(f64::max, f64::NEG_INFINITY, |e| e.hi), slack: 0.0 };
+    !e.meets(&all)
+}
+
 /// Cuts every patch of `own` along `other` and says where each cell is.
-/// `meets(i, j)` is how patch i of `own` and j of `other` meet.
+/// `meets(i, j)` is how patch i of `own` and j of `other` meet. Patches come
+/// with their extents.
 fn classify<'a>(
-    own: &[Patch],
-    other: &[Patch],
-    meets: impl Fn(usize, usize) -> &'a Meet,
+    (own, own_extents): (&[Patch], &[Extent]),
+    (other, other_extents): (&[Patch], &[Extent]),
+    meets: impl Fn(usize, usize) -> &'a Meet + Sync,
     size: f64,
     tol: f64,
 ) -> Result<Vec<(Patch, Side)>, BooleanError> {
     let all_simple = |p: &Patch| p.edges(tol).iter().all(Arc::is_simple);
     let other_simple = other.iter().all(all_simple);
     let failed = |what: &str| BooleanError::InvalidResult(what.to_string());
-    let mut out = Vec::new();
-    for (i, f) in own.iter().enumerate() {
+    // Cutting curved faces along one another is what takes time.
+    let slow = if own.iter().chain(other).any(Patch::is_trimmed) { own.len() } else { 0 };
+    let cells = par_map(own, slow, |i, f| {
+        let near: Vec<bool> = other_extents.iter().map(|e| e.meets(&own_extents[i])).collect();
+        // A solid lies within its faces' extents.
+        if !near.contains(&true) && clear_of_all(&own_extents[i], other_extents) {
+            return Ok(vec![(f.clone(), Side::Outside)]);
+        }
+        let mut out = Vec::new();
         let mut cuts: Vec<(Curve, usize)> = Vec::new();
         let mut knots: Vec<Vec3> = Vec::new();
         let mut same: Vec<usize> = Vec::new();
@@ -1422,7 +1464,7 @@ fn classify<'a>(
             let cells = match f {
                 Patch::Flat { origin, normal, .. } if simple => cut_flat(f, &cuts, &same, other, tol)
                     .map(|cells| cells.into_iter().map(|loops| Patch::Flat { origin: *origin, normal: *normal, loops }).collect()),
-                _ => cut_any(f, &cuts, &knots, &same, other, tol),
+                _ => cut_any(f, &cuts, &knots, &same, other, &near, tol),
             };
             cells
                 .ok_or_else(|| failed("the cuts across a face do not close"))?
@@ -1453,8 +1495,9 @@ fn classify<'a>(
             };
             out.push((cell, side));
         }
-    }
-    Ok(out)
+        Ok(out)
+    });
+    Ok(cells.into_iter().collect::<Result<Vec<_>, BooleanError>>()?.concat())
 }
 
 /// Where faces touch without crossing, the result can pinch to no thickness
@@ -1525,24 +1568,28 @@ fn check_contacts(b: &Brep, tol: f64) -> Result<(), BooleanError> {
 /// curve followed wrongly could otherwise leave two solids run into each other.
 fn check_crossings(a: &[Patch], b: &[Patch], meets: &[Vec<Meet>], result: &Brep, tol: f64) -> Result<(), BooleanError> {
     let edges: Vec<Arc> = result.faces.iter().flat_map(|f| std::iter::once(&f.outer).chain(&f.holes)).flat_map(|lp| result.arcs(lp)).collect();
+    let followed = |c: &&Curve| !matches!(c, Curve::Line { .. } | Curve::Circle { .. });
+    let mut crossings: Vec<(&Patch, &Patch, &Curve)> = Vec::new();
     for (f, row) in a.iter().zip(meets) {
         for (g, met) in b.iter().zip(row) {
-            let Meet::Cross(curves, _) = met else { continue };
-            for c in curves.iter().filter(|c| !matches!(c, Curve::Line { .. } | Curve::Circle { .. })) {
-                let arc = whole(c, &[]);
-                for p in (0..32).map(|k| arc.point((k as f64 + 0.37) / 32.0)) {
-                    let inner = |x: &Patch| x.place(p, 100.0 * tol) == Place::In;
-                    if inner(f) && inner(g) && !edges.iter().any(|e| e.distance(p) <= 100.0 * tol) {
-                        return Err(BooleanError::InvalidResult(format!(
-                            "faces cross near ({:.4}, {:.4}, {:.4}) where the result has no edge",
-                            p.x, p.y, p.z
-                        )));
-                    }
-                }
+            if let Meet::Cross(curves, _) = met {
+                crossings.extend(curves.iter().filter(followed).map(|c| (f, g, c)));
             }
         }
     }
-    Ok(())
+    let missed = par_map(&crossings, crossings.len(), |_, &(f, g, c)| {
+        let arc = whole(c, &[]);
+        let inner = |x: &Patch, p: Vec3| x.place(p, 100.0 * tol) == Place::In;
+        let lost = |p: &Vec3| inner(f, *p) && inner(g, *p) && !edges.iter().any(|e| e.distance(*p) <= 100.0 * tol);
+        (0..32).map(|k| arc.point((k as f64 + 0.37) / 32.0)).find(lost)
+    });
+    match missed.into_iter().flatten().next() {
+        None => Ok(()),
+        Some(p) => Err(BooleanError::InvalidResult(format!(
+            "faces cross near ({:.4}, {:.4}, {:.4}) where the result has no edge",
+            p.x, p.y, p.z
+        ))),
+    }
 }
 
 fn no_thickness(p: Vec3) -> BooleanError {
@@ -1568,10 +1615,13 @@ pub(crate) fn boolean(a: &Brep, b: &Brep, op: BooleanOp, size: f64) -> Result<Br
         corners.iter().flat_map(|p| corners.iter().map(move |q| (*p - *q).length())).fold(size, f64::max)
     };
     // Both solids are cut along the very same curves.
-    let meets: Vec<Vec<Meet>> =
-        pa.iter().map(|f| pb.iter().map(|g| meet_patches(f, g, size, tol)).collect()).collect::<Result<_, BooleanError>>()?;
-    let cells_a = classify(&pa, &pb, |i, j| &meets[i][j], reach, tol)?;
-    let cells_b = classify(&pb, &pa, |i, j| &meets[j][i], reach, tol)?;
+    let extents = |patches: &[Patch]| -> Vec<Extent> { patches.iter().map(|p| Extent::around(&p.samples(), tol)).collect() };
+    let (ea, eb) = (extents(&pa), extents(&pb));
+    let meets: Vec<Vec<Meet>> = par_map(&pa, pa.iter().chain(&pb).filter(|p| p.is_trimmed()).count(), |i, f| pb.iter().zip(&eb).map(|(g, e)| meet_patches(f, g, &ea[i], e, size, tol)).collect())
+        .into_iter()
+        .collect::<Result<_, BooleanError>>()?;
+    let cells_a = classify((&pa, &ea), (&pb, &eb), |i, j| &meets[i][j], reach, tol)?;
+    let cells_b = classify((&pb, &eb), (&pa, &ea), |i, j| &meets[j][i], reach, tol)?;
     check_touching(&pa, &pb, &meets, op, tol)?;
 
     let keep_a = |s: Side| match op {
@@ -2283,6 +2333,50 @@ mod tests {
         let bore = tee.boolean(&rod(0.0, 0.0, -6.0, 0.5, 12.0), Difference).unwrap();
         assert_eq!((bore.validate(), bore.genus()), (Ok(()), Some(1)));
         assert!((bore.volume() - (tee.volume() - 2.5 * PI)).abs() < 1e-10);
+    }
+
+    /// A channel in a gently curved bottom, like a boat's: at its ends the two
+    /// surfaces part at so small an angle that the edge is only known to about
+    /// 1e-12, and integrating along it must not chase that noise.
+    #[test]
+    fn a_channel_that_runs_out_is_integrated_quickly() {
+        let (big, r, down) = (9000.0, 60.0, 48.0);
+        let along_y = [v(0.0, 0.0, 1.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)];
+        let along_x = [v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0), v(1.0, 0.0, 0.0)];
+        let rocker = moved(&turned(&rod(0.0, 0.0, 0.0, big, 1000.0), along_y), v(0.0, -500.0, big));
+        let slab = Brep::make_box(v(-700.0, -200.0, -10.0), 1400.0, 400.0, 170.0);
+        let hull = slab.boolean(&rocker, Intersection).unwrap();
+        let tool = moved(&turned(&rod(0.0, 0.0, 0.0, r, 1600.0), along_x), v(-800.0, 0.0, -down));
+        let cut = hull.boolean(&tool, Difference).unwrap();
+        cut.validate().unwrap();
+
+        // Across the board the channel is the part of its circle above the
+        // bottom, whose height there is `down` + the rocker's rise.
+        let end = (big * big - (big - (r - down)).powi(2)).sqrt();
+        let removed = integrate(
+            |a| {
+                let x = end * a.sin();
+                let h = (down + big - (big * big - x * x).sqrt()).min(r);
+                (r * r * (h / r).acos() - h * (r * r - h * h).sqrt()) * end * a.cos()
+            },
+            -PI / 2.0,
+            PI / 2.0,
+        );
+        let got = hull.volume() - cut.volume();
+        assert!((got / removed - 1.0).abs() < 1e-6, "{got} for {removed}");
+
+        for f in &cut.faces {
+            let Some(loops) = cut.face_strands(f) else { continue };
+            for strand in loops.iter().flatten().filter(|c| matches!(c.curve, Curve::Traced(_))) {
+                let calls = std::cell::Cell::new(0);
+                crate::trim::integral(&f.surface, std::iter::once(strand), &|p| {
+                    calls.set(calls.get() + 1);
+                    [p[0]]
+                });
+                let each = calls.get() / (strand.t.len() - 1);
+                assert!(each < 200, "{each} evaluations for each stretch of {:?}", f.surface);
+            }
+        }
     }
 
     #[test]

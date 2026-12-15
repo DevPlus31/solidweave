@@ -47,7 +47,7 @@ SMLib rows need a built SMLib (`smlib_import.py`, `brep_geometry_validator.exe`)
 | Check | Result |
 |---|---|
 | Parse every `.usda` file in the repo | 137 / 137 files, 132 BrepArray prims |
-| Read → write → read gives identical data | 130 / 130 (the 2 others are deliberately unreadable test files) |
+| Read → write → read gives identical data, material subsets aside, which are not written (2026-12-15) | 131 / 131 (2 others are deliberately unreadable test files) |
 | Same pass/fail verdict as `brep_validator.py` | 132 / 132 files |
 | Reports the defect each `Test_BA_xxx` file was built to trigger | 107 / 107 |
 | `demo` exports pass NVIDIA's validator | 11 / 11 (box, L-bracket, hex prism, cylinder, plate with holes, cone, sphere, torus, turned part, machined block, diamond cut) |

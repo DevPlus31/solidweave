@@ -322,7 +322,7 @@ them is not in the repository.
 | Check | Result |
 |---|---|
 | NVIDIA's `.usda` files parsed (2026-10-13) | 137 / 137 |
-| Exact read → write → read round trips (2026-10-13) | 130 / 130 (the 2 others are deliberately unreadable) |
+| Exact read → write → read round trips, material subsets aside, which are not written (2026-12-15) | 131 / 131 (2 others are deliberately unreadable) |
 | Same pass/fail verdict as NVIDIA's Python validator | 129 / 129 files of `TestFiles/`; 132 / 132 on 2026-10-13 |
 | Defect each `Test_BA_xxx` file targets is reported | 107 / 107 |
 | Files that each break one of the 17 rules between arrays and geometry (`broken_files.py`) | same verdict as NVIDIA's validator on 24 / 24 |

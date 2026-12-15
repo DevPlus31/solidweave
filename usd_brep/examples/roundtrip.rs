@@ -1,4 +1,5 @@
-//! Read → write → read every BrepArray and check nothing changed.
+//! Read → write → read every BrepArray and check nothing changed. Exits 1 if
+//! anything did. Material subsets are left out: `to_usda` does not write them.
 use usd_brep::BrepArray;
 
 fn strip(mut b: BrepArray) -> BrepArray {
@@ -6,6 +7,7 @@ fn strip(mut b: BrepArray) -> BrepArray {
     b.read_issues.clear();
     b.path.clear();
     b.api_schemas.clear();
+    b.subsets.clear();
     b
 }
 
@@ -18,8 +20,11 @@ fn main() {
             let again = BrepArray::read_all(&b.to_usda()).unwrap().remove(0);
             assert!(again.read_issues.is_empty(), "{path}: {:?}", again.read_issues);
             let expect = b.clone();
-            if strip(expect) == strip(again.clone()) || format!("{:?}", strip(b.clone())) == format!("{:?}", strip(again.clone())) { same += 1 } else { diff += 1; println!("DIFF {path} {}", b.path) }
+            if strip(expect) == strip(again.clone()) || format!("{:?}", strip(b.clone())) == format!("{:?}", strip(again.clone())) { same += 1 } else { diff += 1; eprintln!("DIFF {path} {}", b.path) }
         }
     }
     println!("round-trip identical: {same}, different: {diff}, skipped (bad input): {skipped}");
+    if diff > 0 {
+        std::process::exit(1);
+    }
 }

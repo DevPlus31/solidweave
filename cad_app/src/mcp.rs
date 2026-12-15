@@ -23,7 +23,7 @@
 //! locks; and nothing is cached beyond the graph's own incremental
 //! evaluation, since a full check of the examples takes milliseconds.
 
-use crate::ai::{self, Entry};
+use crate::ai::{self, Entry, ToolReply};
 use crate::document::{Positions, load_text, read_file, result_solids, save_text, stl, usda, usdc, write_file};
 use crate::revision::Revisions;
 use node_graph::Graph;
@@ -37,7 +37,7 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 /// How many edits made with an idempotency key are remembered.
 const REMEMBERED_EDITS: usize = 64;
 /// The tools that read the graph, and take an optional `revision`.
-const READS: [&str; 3] = ["get_graph", "check", "inspect"];
+const READS: [&str; 5] = ["get_graph", "check", "inspect", "check_fit", "render"];
 
 struct OpenFile {
     path: PathBuf,
@@ -51,6 +51,18 @@ struct AppliedEdit {
     /// The file, tool and arguments, to catch a key used for something else.
     request: String,
     reply: String,
+}
+
+/// What a tool gives back: text, and perhaps a picture.
+struct Reply {
+    text: String,
+    png: Option<Vec<u8>>,
+}
+
+impl From<String> for Reply {
+    fn from(text: String) -> Self {
+        Self { text, png: None }
+    }
 }
 
 pub struct Server {
@@ -90,8 +102,13 @@ impl Server {
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                let (ok, text) = self.call(name, &args);
-                Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": !ok }))
+                let (ok, text, png) = match self.call(name, &args) {
+                    Ok(Reply { text, png }) => (true, text, png),
+                    Err(text) => (false, text, None),
+                };
+                let mut content = vec![json!({ "type": "text", "text": text })];
+                content.extend(png.map(|p| json!({ "type": "image", "data": ai::base64(&p), "mimeType": "image/png" })));
+                Ok(json!({ "content": content, "isError": !ok }))
             }
             other => Err(json!({ "code": -32601, "message": format!("method not found: {other}") })),
         };
@@ -101,25 +118,21 @@ impl Server {
         })
     }
 
-    /// Runs one tool. Returns (success, text for the client).
-    fn call(&mut self, name: &str, args: &Value) -> (bool, String) {
+    /// Runs one tool. An error is text for the client too.
+    fn call(&mut self, name: &str, args: &Value) -> Result<Reply, String> {
         let path = || string(args, "path")?.map(PathBuf::from).ok_or_else(|| format!("{name} needs a string 'path'"));
-        let result = match name {
-            "open" => path().and_then(|p| self.open(p)),
-            "guide" => Ok(instructions()),
-            "export" => path().and_then(|p| self.export(p)),
+        match name {
+            "open" => path().and_then(|p| self.open(p)).map(Reply::from),
+            "guide" => Ok(instructions().into()),
+            "export" => path().and_then(|p| self.export(p)).map(Reply::from),
             _ if READS.contains(&name) => self.read(name, args),
-            _ => self.edit(name, args),
-        };
-        match result {
-            Ok(text) => (true, text),
-            Err(text) => (false, text),
+            _ => self.edit(name, args).map(Reply::from),
         }
     }
 
-    /// The graph and its check report, or one node, now or at an earlier
-    /// revision.
-    fn read(&mut self, name: &str, args: &Value) -> Result<String, String> {
+    /// The graph and its check report, one node, a fit report or a picture, now
+    /// or at an earlier revision.
+    fn read(&mut self, name: &str, args: &Value) -> Result<Reply, String> {
         self.reload_if_changed()?;
         let head = self.revisions.record(&self.graph);
         let mut old = None;
@@ -129,18 +142,19 @@ impl Server {
             old = Some(Graph::from_text(text)?);
             label = format!("revision: {r} (an earlier one; the current one is {head})");
         }
-        if name == "inspect" {
-            // One node is not the whole graph, so this does not count as
+        if !matches!(name, "get_graph" | "check") {
+            // These do not give the whole graph, so they do not count as
             // having shown the client the current revision.
             return match ai::run_tool(old.as_mut().unwrap_or(&mut self.graph), name, args) {
-                (Entry::Refused(_), e) => Err(e),
-                (_, text) => Ok(format!("{label}\n{text}")),
+                ToolReply { entry: Entry::Refused(_), text, .. } => Err(text),
+                ToolReply { text, png, .. } => Ok(Reply { text: format!("{label}\n{text}"), png }),
             };
         }
         Ok(match &mut old {
             Some(g) => format!("{label}\n{}", ai::state(g)),
             None => self.describe(),
-        })
+        }
+        .into())
     }
 
     /// Makes one edit, unless the graph is no longer what the client based
@@ -164,7 +178,7 @@ impl Server {
             return Err(self.conflict(&base, &head));
         }
         let positions = self.positions.clone();
-        let (entry, text) = ai::run_tool(&mut self.graph, name, args);
+        let ToolReply { entry, text, .. } = ai::run_tool(&mut self.graph, name, args);
         if matches!(entry, Entry::Refused(_)) {
             return Err(text);
         }
@@ -371,7 +385,7 @@ mod tests {
         assert_eq!(s.handle(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })), None);
         let list = s.handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["write_graph", "patch", "add_node", "remove_node", "connect", "disconnect", "set_slider", "set_name", "check", "inspect", "open", "get_graph", "guide", "export"]);
+        assert_eq!(names, ["write_graph", "patch", "add_node", "remove_node", "connect", "set_input", "disconnect", "set_slider", "set_name", "check", "inspect", "check_fit", "render", "open", "get_graph", "guide", "export"]);
         assert!(list["result"]["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["type"] == "object"));
         let unknown = s.handle(&json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" })).unwrap();
         assert_eq!(unknown["error"]["code"], -32601);
@@ -402,6 +416,27 @@ mod tests {
         assert!(ok, "{text}");
         let breps = usd_brep::BrepArray::read_bytes(&std::fs::read(&usdc_path).unwrap()).unwrap();
         assert!(usd_brep::validate(&breps[0]).is_empty());
+    }
+
+    #[test]
+    fn reading_tools_leave_the_file_alone_and_render_sends_a_picture() {
+        let path = temp_file("look");
+        let mut s = Server::default();
+        call(&mut s, "open", json!({ "path": path }));
+        let text = "n0 = Slider(value=2, range=1..5)\nn1 = Sphere(radius=n0.N)\nn2 = Sphere(x=6, radius=3)";
+        call(&mut s, "write_graph", json!({ "text": text }));
+        let before = std::fs::read_to_string(&path).unwrap();
+        let (ok, text) = call(&mut s, "check_fit", json!({ "sliders": ["n0"] }));
+        assert!(ok && text.contains("n0 Slider = 5:\n    n1 Sphere and n2 Sphere OVERLAP"), "{text}");
+        let request = |args: Value| json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": "render", "arguments": args } });
+        let reply = s.handle(&request(json!({ "view": "top", "hide": ["n2"] }))).unwrap();
+        let content = reply["result"]["content"].as_array().unwrap();
+        assert!(content[0]["text"].as_str().unwrap().contains("tan: n1 Sphere"), "{}", content[0]);
+        assert_eq!((content[1]["type"].as_str(), content[1]["mimeType"].as_str()), (Some("image"), Some("image/png")));
+        assert!(content[1]["data"].as_str().unwrap().starts_with("iVBORw0KGgo"), "the PNG signature in base64");
+        let (ok, text) = call(&mut s, "render", json!({ "view": 3 }));
+        assert!(!ok && text.contains("'view' must be a string"), "{text}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
 
     #[test]

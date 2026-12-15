@@ -17,7 +17,7 @@
 
 use crate::ai::{self, Assistant, Entry, Next};
 use crate::document::{EXAMPLES, EXTENSION, History, Positions, PreviewChoices, Snapshot, graph_text, load_text, read_file, result_solids, save_text, stl, usda, usdc, write_file};
-use crate::editor::{GraphViewer, MIN_ZOOM, Renaming, canvas_positions, snarl_from_graph};
+use crate::editor::{GraphViewer, MIN_ZOOM, Typing, canvas_positions, snarl_from_graph};
 use crate::viewport::{self, Camera, Scene};
 use egui::{Button, Key, KeyboardShortcut, Modifiers};
 use egui_snarl::Snarl;
@@ -76,7 +76,7 @@ pub struct CadApp {
     recompute_time: Duration,
     moved_at: Instant,
     /// The node being renamed on the canvas, if any.
-    renaming: Renaming,
+    typing: Option<Typing>,
     /// Bring the whole graph into view on the next frame.
     fit_canvas: bool,
     /// A pointer gesture is changing the graph; it has recorded its undo step.
@@ -124,7 +124,7 @@ impl CadApp {
             preview: PreviewChoices::new(),
             recompute_time: Duration::ZERO,
             moved_at: Instant::now(),
-            renaming: None,
+            typing: None,
             fit_canvas: true,
             gesture_open: false,
             error: None,
@@ -165,7 +165,7 @@ impl CadApp {
         self.history.clear();
         self.selected.clear();
         self.preview.clear();
-        self.renaming = None;
+        self.typing = None;
         self.fit_canvas = true;
         self.error = None;
         self.refresh_scene();
@@ -573,7 +573,7 @@ impl eframe::App for CadApp {
             let before = self.snapshot();
             let preview = self.preview.clone();
             let fit = std::mem::take(&mut self.fit_canvas).then(|| ui.available_rect_before_wrap());
-            let mut viewer = GraphViewer { graph: &mut self.graph, message: &mut self.error, preview: &mut self.preview, renaming: &mut self.renaming, fit };
+            let mut viewer = GraphViewer { graph: &mut self.graph, message: &mut self.error, preview: &mut self.preview, typing: &mut self.typing, fit };
             self.canvas.show(&mut viewer, &SnarlStyle { min_scale: Some(MIN_ZOOM), ..SnarlStyle::new() }, "graph", ui);
             scene_dirty |= self.preview != preview;
             // An edit changed the graph: one undo step per pointer gesture.

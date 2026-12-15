@@ -7,19 +7,19 @@
 //! ```text
 //! n0 = Slider(name="plate width", value=40, range=0..100)
 //! n2 = Rectangle(x=n0.N, y=5)
-//! n4 = Extrude(profile=n2.R, height=n3.N)   # ERROR: anything after # is ignored
+//! n3 = Move(profile=n2.R, x=n0.N / 2 + 1)
+//! n4 = Extrude(profile=n3.P, height=n1.N)   # ERROR: anything after # is ignored
 //! ```
 //!
 //! An input is wired from `n<id>.<output>`, left at its default (the default
-//! value, or `∅` for inputs without one), or omitted. Other constants are
-//! refused: numbers come from Sliders, so they stay editable. Leading
+//! value, or `∅` for inputs without one), or omitted. A number input may also
+//! be a constant or a formula; see `formula`. Leading
 //! `key=value` items that are not inputs set the node's state, such as a
 //! Slider's value and range. Any node may have a `name` in double quotes,
 //! which only helps the reader: wires use ids. Node ids are kept as written.
 
 use crate::graph::{Graph, NodeId};
 use crate::nodes::create;
-use crate::value::Value;
 
 /// One `n<id> = Name(args)` line.
 struct Line<'a> {
@@ -43,12 +43,16 @@ fn parse_line(number: usize, line: &str) -> Result<Option<Line<'_>>, String> {
     if body.matches('"').count() % 2 == 1 {
         return Err(err("a name is missing its closing quote"));
     }
-    // A comma inside a quoted name does not end the item.
-    let mut quoted = false;
+    // A comma inside a quoted name or a function's brackets does not end the
+    // item.
+    let (mut quoted, mut depth) = (false, 0);
     let args = body
         .split(|c| {
             quoted ^= c == '"';
-            c == ',' && !quoted
+            if !quoted {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+            }
+            c == ',' && !quoted && depth == 0
         })
         .map(str::trim)
         .filter(|a| !a.is_empty())
@@ -69,7 +73,7 @@ impl Graph {
         let lines: Vec<Line> =
             text.lines().enumerate().filter_map(|(i, l)| parse_line(i + 1, l).transpose()).collect::<Result<_, _>>()?;
         let mut g = Graph::new();
-        let mut wires = Vec::new();
+        let mut set = Vec::new();
         for l in &lines {
             let mut ty = create(l.name).ok_or_else(|| format!("line {}: unknown node '{}'", l.number, l.name))?;
             let inputs = ty.inputs();
@@ -79,32 +83,16 @@ impl Graph {
                     label = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
                     continue;
                 }
-                let Some((port, spec)) = inputs.iter().enumerate().find(|(_, p)| p.name == key) else {
-                    ty.set_state(key, value).map_err(|e| format!("line {}: {e}", l.number))?;
-                    continue;
-                };
-                if let Some((from, output)) = value.split_once('.').and_then(|(n, o)| Some((parse_id(n)?, o))) {
-                    wires.push((l.number, from, output, l.id, port));
-                    continue;
-                }
-                // Not a wire: only the input's own default is allowed.
-                let default = spec.default.as_ref().map_or("∅".to_string(), Value::to_string);
-                if value != default {
-                    return Err(format!(
-                        "line {}: {key}={value}: constant inputs are not supported (default is {default}); wire a Slider instead",
-                        l.number
-                    ));
+                match inputs.iter().position(|p| p.name == key) {
+                    // The nodes it reads may come further down.
+                    Some(port) => set.push((l.number, l.id, port, key, value)),
+                    None => ty.set_state(key, value).map_err(|e| format!("line {}: {e}", l.number))?,
                 }
             }
             g.place_node(l.id, ty).and_then(|()| g.set_label(l.id, label)).map_err(|e| format!("line {}: {e}", l.number))?;
         }
-        for (number, from, output, to, port) in wires {
-            let outputs = g.node_type(from).ok_or_else(|| format!("line {number}: no node n{}", from.0))?.outputs();
-            let out = outputs
-                .iter()
-                .position(|p| p.name == output)
-                .ok_or_else(|| format!("line {number}: n{} has no output '{output}'", from.0))?;
-            g.connect(from, out, to, port).map_err(|e| format!("line {number}: {e}"))?;
+        for (number, to, port, key, value) in set {
+            g.set_input(to, port, value).map_err(|e| format!("line {number}: {key}={value}: {e}"))?;
         }
         Ok(g)
     }
@@ -182,9 +170,13 @@ mod tests {
     fn errors_name_the_line() {
         let cases = [
             ("n0 = Teleport()", "line 1: unknown node 'Teleport'"),
-            ("n0 = Rectangle(x=n7.N)", "line 1: no node n7"),
-            ("n0 = Slider(value=1, range=0..2)\nn1 = Volume(solid=n0.N)", "line 2: type mismatch"),
-            ("n0 = Rectangle(x=12)", "constant inputs are not supported"),
+            ("n0 = Rectangle(x=n7.N)", "line 1: x=n7.N: no node n7"),
+            ("n0 = Rectangle(x=n7.N + 1)", "line 1: x=n7.N + 1: no node n7"),
+            ("n0 = Slider(value=1, range=0..2)\nn1 = Volume(solid=n0.N)", "line 2: solid=n0.N: type mismatch"),
+            ("n0 = Rectangle(x=12 +)", "line 1: x=12 +: the formula stops"),
+            ("n0 = Rectangle(x=min(1, 2)", "a ')' is missing"),
+            ("n0 = Volume(solid=12)", "input 'solid' takes a Solid"),
+            ("n0 = Rectangle()\nn1 = Circle(x=n0.R * 2)", "n0.R is a Profile, and formulas work on numbers"),
             ("n0 = Slider(colour=red)", "line 1: Slider has no setting 'colour'"),
             ("n0 = Rectangle()\nn0 = Circle()", "line 2: n0 is defined twice"),
             ("n0 = Circle(name=\"hole)", "line 1: a name is missing its closing quote"),
@@ -200,6 +192,68 @@ mod tests {
     #[test]
     fn cycles_are_refused_when_reading_too() {
         let text = "n0 = Move(profile=n1.P)\nn1 = Move(profile=n0.P)";
+        assert!(Graph::from_text(text).err().unwrap().contains("cycle"));
+    }
+
+    #[test]
+    fn constants_and_formulas_round_trip_and_follow_their_sources() {
+        let text = "\
+n0 = Slider(value=60, range=10..100)
+n1 = Series(start=0, step=n0.N / 4, count=3)
+n2 = Circle(x=n1.S - n0.N / 2, y=-12.5, radius=min(n0.N / 10, 4))
+n3 = Extrude(profile=n2.C, height=1)
+";
+        let mut g = Graph::from_text(text).unwrap();
+        // x reads two outputs and radius one; Extrude's height is its default.
+        assert_eq!(g.wires().iter().filter(|w| w.to == NodeId(2)).count(), 3);
+        assert!(g.formula(NodeId(2), 1).as_deref() == Some("-12.5") && !g.is_set(NodeId(3), 1));
+        assert_eq!(g.to_text(), text);
+        let circles = |g: &Graph| -> Vec<(f64, f64, f64)> {
+            g.output(NodeId(2), 0)
+                .iter()
+                .map(|v| match v.as_profile().unwrap().outer {
+                    mini_brep::Ring::Circle { center, radius } => (center.x, center.y, radius),
+                    _ => panic!(),
+                })
+                .collect()
+        };
+        g.evaluate();
+        assert_eq!(circles(&g), [(-30.0, -12.5, 4.0), (-15.0, -12.5, 4.0), (0.0, -12.5, 4.0)]);
+        g.set_number(NodeId(0), 20.0).unwrap();
+        g.evaluate();
+        assert_eq!(circles(&g), [(-10.0, -12.5, 2.0), (-5.0, -12.5, 2.0), (0.0, -12.5, 2.0)]);
+    }
+
+    #[test]
+    fn a_formula_that_gives_no_number_is_an_error_of_its_node() {
+        let mut g = Graph::from_text("n0 = Slider(value=0, range=0..9)\nn1 = Circle(radius=5 / n0.N)\nn2 = Extrude(profile=n1.C)").unwrap();
+        g.evaluate();
+        assert_eq!(g.error(NodeId(1)), Some("radius = 5 / n0.N comes out as inf, not a usable number"));
+        assert_eq!(g.error(NodeId(2)), Some("upstream Circle failed"));
+        g.set_number(NodeId(0), 5.0).unwrap();
+        g.evaluate();
+        assert_eq!(g.error(NodeId(2)), None);
+    }
+
+    #[test]
+    fn wires_formulas_and_defaults_replace_each_other() {
+        let mut g = Graph::from_text("n0 = Slider(value=4, range=0..9)\nn1 = Slider(value=3, range=0..9)\nn2 = Rectangle(x=n0.N + n1.N, y=n0.N)").unwrap();
+        let x = (NodeId(2), 0);
+        g.connect(NodeId(1), 0, x.0, x.1).unwrap();
+        assert!(g.to_text().contains("x=n1.N, y=n0.N") && g.wires().len() == 2);
+        g.set_input(x.0, x.1, "n0.N * n1.N").unwrap();
+        // Refused, so nothing changes.
+        assert!(g.set_input(x.0, x.1, "n0.N * ").is_err());
+        assert!(g.set_input(x.0, x.1, "n2.R").is_err() && g.set_input(x.0, x.1, "n9.N + 1").is_err());
+        assert_eq!(g.formula(x.0, x.1).as_deref(), Some("n0.N * n1.N"));
+        // A formula goes when a node it reads does.
+        g.remove_node(NodeId(1)).unwrap();
+        assert!(g.to_text().contains("Rectangle(x=10, y=n0.N)") && g.wires().len() == 1);
+        g.set_input(x.0, x.1, "7").unwrap();
+        g.disconnect(x.0, x.1);
+        assert!(!g.is_set(x.0, x.1));
+        // A cycle through a formula.
+        let text = "n0 = Circle(x=n2.V / 2)\nn1 = Extrude(profile=n0.C)\nn2 = Volume(solid=n1.S)";
         assert!(Graph::from_text(text).err().unwrap().contains("cycle"));
     }
 }

@@ -3,8 +3,8 @@
 //! The model is given the node catalog, the graph's text form and a set of
 //! tools that map one to one onto `node_graph::Command` (plus `patch`, several
 //! of them applied together or not at all; `write_graph`, which replaces the
-//! graph through `Graph::from_text`; and `check`). It
-//! never sees or edits geometry. When it says it is done, the graph is
+//! graph through `Graph::from_text`; `check`; `check_fit`; and `render`, a
+//! picture). It never edits geometry. When it says it is done, the graph is
 //! checked; if anything is wrong the report goes back to it to fix, a few
 //! times at most. That loop is `Assistant::receive`.
 //!
@@ -13,6 +13,9 @@
 //! a background thread in the app.
 
 use crate::document::graph_text;
+use crate::render::{self, Options};
+use base64::Engine as _;
+use base64::prelude::BASE64_STANDARD;
 use node_graph::{Command, Graph, NodeId, catalog};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -32,6 +35,9 @@ const MAX_FIX_ROUNDS: usize = 3;
 const MAX_TOKENS: usize = 16_000;
 /// How long one request may take before it counts as failed.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+/// Seconds `check_fit` may take unless told otherwise, and at most. The editor
+/// waits for it, so the first is short.
+const FIT_SECONDS: (f64, f64) = (20.0, 300.0);
 
 /// One line of the assistant panel.
 #[derive(Debug, Clone, PartialEq)]
@@ -122,13 +128,20 @@ impl Assistant {
                 }
                 Some("tool_use") => {
                     let name = block["name"].as_str().unwrap_or("");
-                    let (entry, text) = run_tool(graph, name, &block["input"]);
+                    let ToolReply { entry, text, png } = run_tool(graph, name, &block["input"]);
                     let ok = !matches!(entry, Entry::Refused(_));
                     self.log.push(entry);
+                    let content = match png {
+                        None => json!(text),
+                        Some(png) => json!([
+                            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": base64(&png) } },
+                            { "type": "text", "text": text },
+                        ]),
+                    };
                     results.push(json!({
                         "type": "tool_result",
                         "tool_use_id": block["id"],
-                        "content": text,
+                        "content": content,
                         "is_error": !ok,
                     }));
                 }
@@ -185,10 +198,68 @@ impl Assistant {
     }
 }
 
-/// Runs one tool call on the graph: the log entry for people and the text
-/// for the model. A `Refused` entry means the call failed and changed nothing.
-/// Shared by the in-app assistant and the MCP server.
-pub fn run_tool(graph: &mut Graph, name: &str, input: &Value) -> (Entry, String) {
+/// What a tool call gives back: the log entry for people, the text for the
+/// model, and for `render` a PNG picture.
+pub struct ToolReply {
+    pub entry: Entry,
+    pub text: String,
+    pub png: Option<Vec<u8>>,
+}
+
+pub fn base64(bytes: &[u8]) -> String {
+    BASE64_STANDARD.encode(bytes)
+}
+
+/// Runs one tool call on the graph. A `Refused` entry means the call failed
+/// and changed nothing. Shared by the in-app assistant and the MCP server.
+pub fn run_tool(graph: &mut Graph, name: &str, input: &Value) -> ToolReply {
+    if name == "render" {
+        return match picture_options(input).and_then(|o| render::render(graph, &o)) {
+            Ok(p) => ToolReply { entry: Entry::Check(format!("looked at the part\n{}", p.legend)), text: p.legend, png: Some(p.png) },
+            Err(e) => ToolReply { entry: Entry::Refused(e.clone()), text: e, png: None },
+        };
+    }
+    let (entry, text) = run_text_tool(graph, name, input);
+    ToolReply { entry, text, png: None }
+}
+
+/// An optional list of node ids.
+fn node_list(input: &Value, key: &str) -> Result<Option<Vec<NodeId>>, String> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let wrong = || format!("'{key}' must be a list of node ids such as [\"n3\"], got {v}");
+            v.as_array().ok_or_else(wrong)?.iter().map(|n| n.as_str().ok_or_else(wrong).and_then(node_id)).collect::<Result<_, _>>().map(Some)
+        }
+    }
+}
+
+fn picture_options(input: &Value) -> Result<Options, String> {
+    let text = |key: &str| match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| format!("'{key}' must be a string, got {v}")),
+    };
+    let nodes = |key: &str| node_list(input, key).map(Option::unwrap_or_default);
+    Ok(Options { view: text("view")?, section: text("section")?, nodes: nodes("nodes")?, hide: nodes("hide")?, focus: nodes("focus")? })
+}
+
+fn check_fit(graph: &mut Graph, input: &Value) -> Result<String, String> {
+    let seconds = match input.get("max_seconds") {
+        None | Some(Value::Null) => FIT_SECONDS.0,
+        Some(v) => v.as_f64().filter(|s| *s >= 0.0).ok_or_else(|| format!("'max_seconds' must be a number, got {v}"))?.min(FIT_SECONDS.1),
+    };
+    let sliders = node_list(input, "sliders")?;
+    graph.check_fit(sliders.as_deref(), Duration::from_secs_f64(seconds)).map(|r| r.to_string())
+}
+
+/// The tools that answer in words alone.
+fn run_text_tool(graph: &mut Graph, name: &str, input: &Value) -> (Entry, String) {
+    if name == "check_fit" {
+        return match check_fit(graph, input) {
+            Ok(text) => (Entry::Check(text.clone()), text),
+            Err(e) => (Entry::Refused(e.clone()), e),
+        };
+    }
     if name == "check" {
         let report = graph.check();
         return (Entry::Check(report.to_string()), state(graph));
@@ -254,6 +325,9 @@ fn patch_op(graph: &mut Graph, op: &Value, names: &mut HashMap<String, NodeId>) 
             input[key] = json!(port.map_or(format!("n{}", id.0), |p| format!("n{}.{p}", id.0)));
         }
     }
+    if let Some(formula) = op.get("formula").and_then(Value::as_str) {
+        input["formula"] = json!(with_node_ids(formula, names));
+    }
     let name = match op.get("as") {
         None | Some(Value::Null) => None,
         Some(_) if kind != "add_node" => return Err("only add_node takes 'as'".into()),
@@ -273,6 +347,32 @@ fn patch_op(graph: &mut Graph, op: &Value, names: &mut HashMap<String, NodeId>) 
     Ok(msg)
 }
 
+/// A formula with the names given in a patch replaced by node ids:
+/// `width.N / 2` becomes `n7.N / 2`.
+fn with_node_ids(formula: &str, names: &HashMap<String, NodeId>) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let mut rest = formula;
+    while !rest.is_empty() {
+        let end = rest.find(|c| !word(c)).unwrap_or(rest.len());
+        let (name, after) = rest.split_at(end);
+        match names.get(name).filter(|_| after.starts_with('.')) {
+            Some(id) => out.push_str(&format!("n{}", id.0)),
+            None => out.push_str(name),
+        }
+        let next = after.find(word).unwrap_or(after.len());
+        out.push_str(&after[..next]);
+        rest = &after[next..];
+        // What follows a point is a port, or the digits of a number.
+        if out.ends_with('.') {
+            let end = rest.find(|c| !word(c)).unwrap_or(rest.len());
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        }
+    }
+    out
+}
+
 /// The graph's text form and its check report, as the model reads them.
 pub fn state(graph: &mut Graph) -> String {
     let report = graph.check();
@@ -288,9 +388,12 @@ nodes; you edit the graph with the tools, never geometry directly.
 
 How graphs work:
 - Each line of the text form is one node: `n4 = Extrude(profile=n2.R, height=n3.N)`. An input is either \
-wired from another node's output (`n2.R`) or left at its default.
-- Every number comes from a Slider, so the user can adjust it later. Add a Slider, set its value and a \
-sensible range with set_slider, and wire it in. Inputs left at their default show the default.
+wired from another node's output (`n2.R`), set to a number or a formula, or left at its default.
+- Give every number the user may want to adjust a Slider, with a sensible range over which the part still works. \
+Numbers that follow from others are formulas, right in the input: `x=n0.N / 2 - 5`, `radius=min(n1.N, 4)`. They know \
++ - * / and brackets, pi, sqrt, abs, round, floor, ceil, min, max, and sin, cos, tan, asin, acos, atan in degrees. \
+Numbers that never change are constants: `y=90`. So a part that must stay centred, flush or clear of another does so by \
+formula, not by two Sliders that happen to agree.
 - Name every Slider after what it sets, and each finished part after what it is, with set_name or in the text form: \
 `n3 = Slider(name=\"plate thickness\", value=6, range=1..20)`. The user sees the names in the editor. Wires always use ids.
 - Lengths are in millimetres. Profiles lie on the XY plane; Extrude goes up along +Z.
@@ -303,6 +406,8 @@ gives a solid in separate pieces; the check says so, as it is seldom what is wan
 
 Work like this: build the part with the tools (write_graph is quickest for a new part; patch for a \
 change that takes several edits; the other tools for a single edit), then call check and fix every problem it lists. \
+Then look at it with render, from more than one side, and with a section if it has an inside: check cannot tell a wrong \
+shape from a right one. If there are several parts, or Sliders with ranges that could break it, call check_fit. \
 When a size or position is not what you meant, inspect the nodes that lead to it. Keep node ids stable when editing. When \
 the check is clean, reply with one or two sentences saying what you made and which sliders matter.
 
@@ -337,13 +442,14 @@ in the same patch use that name as the node id, e.g. {op: add_node, type: Slider
             json!({ "ops": { "type": "array", "minItems": 1, "items": {
                 "type": "object",
                 "properties": {
-                    "op": { "type": "string", "enum": ["add_node", "remove_node", "connect", "disconnect", "set_slider", "set_name"] },
+                    "op": { "type": "string", "enum": ["add_node", "remove_node", "connect", "set_input", "disconnect", "set_slider", "set_name"] },
                     "type": { "type": "string", "description": "add_node: a node type from the catalog" },
                     "as": { "type": "string", "description": "add_node: a name for the new node within this patch" },
                     "node": node,
                     "from": pin("connect: the output"),
                     "to": pin("connect: the input"),
-                    "input": pin("disconnect: the input"),
+                    "input": pin("set_input, disconnect: the input"),
+                    "formula": { "type": "string", "description": "set_input: a number or formula; names given with 'as' work in it, e.g. h.N / 2" },
                     "value": { "type": "number" },
                     "min": { "type": "number" },
                     "max": { "type": "number" },
@@ -356,7 +462,13 @@ in the same patch use that name as the node id, e.g. {op: add_node, type: Slider
         tool("add_node", "Add a node. The reply gives its id and ports.", json!({ "type": { "type": "string", "description": "A node type from the catalog" } }), &["type"]),
         tool("remove_node", "Remove a node and its wires.", json!({ "node": node }), &["node"]),
         tool("connect", "Wire an output into an input, replacing any wire there.", json!({ "from": pin("The output"), "to": pin("The input") }), &["from", "to"]),
-        tool("disconnect", "Remove the wire into an input, which goes back to its default.", json!({ "input": pin("The input") }), &["input"]),
+        tool(
+            "set_input",
+            "Set a number input to a constant or a formula, replacing any wire there.",
+            json!({ "input": pin("The input"), "formula": { "type": "string", "description": "Such as 90, n0.N / 2 - 5 or max(n1.N, 3)" } }),
+            &["input", "formula"],
+        ),
+        tool("disconnect", "Remove the wire or formula of an input, which goes back to its default.", json!({ "input": pin("The input") }), &["input"]),
         tool(
             "set_slider",
             "Set a Slider's value, and its range if min and max are given.",
@@ -371,6 +483,28 @@ in the same patch use that name as the node id, e.g. {op: add_node, type: Slider
         ),
         tool("check", "Evaluate the graph. Returns its text form, the solids it makes and every problem.", json!({}), &[]),
         tool("inspect", "What one node makes, with sizes and positions: also steps that check does not list, such as a profile, a boolean's cutter or a list of numbers.", json!({ "node": node }), &["node"]),
+        tool(
+            "check_fit",
+            "Check a part of several solids, and the Sliders' ranges: which solids overlap (touching is fine), then what goes \
+wrong with each Slider at either end of its range, the others staying as they are. The graph is not changed.",
+            json!({
+                "sliders": { "type": "array", "items": node, "description": "Only try these Sliders; an empty list tries none. Default: all" },
+                "max_seconds": { "type": "number", "description": "Stop trying Sliders after this long (default 20, at most 300); the report says which were not tried" },
+            }),
+            &[],
+        ),
+        tool(
+            "render",
+            "Look at the part: a picture, each node in its own colour, with a legend. No perspective, so sizes can be compared.",
+            json!({
+                "view": { "type": "string", "enum": render::view_names(), "description": "Where to look from; front is from -y, right from +x. Default: iso, from the front right and above" },
+                "section": { "type": "string", "description": "Cut the part open at a plane such as y=0 and take away the viewer's side, to see inside" },
+                "nodes": { "type": "array", "items": node, "description": "Draw only these nodes; also steps, such as a boolean's cutter. Default: all results" },
+                "hide": { "type": "array", "items": node, "description": "Leave these nodes out" },
+                "focus": { "type": "array", "items": node, "description": "Fill the picture with these nodes, to see a detail" },
+            }),
+            &[],
+        ),
     ])
 }
 
@@ -385,6 +519,12 @@ pub fn command(name: &str, input: &Value) -> Result<Command, String> {
             let (from, output) = pin(text("from")?)?;
             let (to, input) = pin(text("to")?)?;
             Command::Connect { from, output, to, input }
+        }
+        "set_input" => {
+            let (node, input) = pin(text("input")?)?;
+            // A plain number is as good as its text.
+            let value = number("formula").map_or_else(|| text("formula").map(str::to_string), |n| Ok(n.to_string()))?;
+            Command::SetInput { node, input, value }
         }
         "disconnect" => {
             let (node, input) = pin(text("input")?)?;
@@ -462,6 +602,8 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
                 Command::Connect { from: NodeId(2), output: "R".into(), to: NodeId(4), input: "profile".into() },
             ),
             ("disconnect", json!({ "input": "n4.height" }), Command::Disconnect { node: NodeId(4), input: "height".into() }),
+            ("set_input", json!({ "input": "n1.x", "formula": "n0.N / 2" }), Command::SetInput { node: NodeId(1), input: "x".into(), value: "n0.N / 2".into() }),
+            ("set_input", json!({ "input": "n1.x", "formula": 90 }), Command::SetInput { node: NodeId(1), input: "x".into(), value: "90".into() }),
             ("set_name", json!({ "node": "n0", "name": "width" }), Command::SetName { node: NodeId(0), name: "width".into() }),
             ("set_slider", json!({ "node": "n0", "value": 3 }), Command::SetSlider { node: NodeId(0), value: 3.0, range: None }),
             (
@@ -496,7 +638,7 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
             { "op": "connect", "from": "r.N", "to": "ball.radius" },
             { "op": "set_slider", "node": "n3", "value": 8 },
         ] });
-        let (entry, text) = run_tool(&mut g, "patch", &ops);
+        let ToolReply { entry, text, .. } = run_tool(&mut g, "patch", &ops);
         assert!(matches!(entry, Entry::Edit(_)), "{entry:?}");
         assert!(text.contains("wired n5.N into n6.radius") && text.contains("n4 Extrude: solid, volume 4800"), "{text}");
         assert!(text.contains("Problems:\n  none"), "{text}");
@@ -505,9 +647,9 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
     #[test]
     fn inspect_reads_one_node_and_is_not_an_edit() {
         let mut g = Graph::from_text(PLATE).unwrap();
-        let (entry, text) = run_tool(&mut g, "inspect", &json!({ "node": "n2" }));
+        let ToolReply { entry, text, .. } = run_tool(&mut g, "inspect", &json!({ "node": "n2" }));
         assert!(matches!(entry, Entry::Check(_)) && text.contains("4 corners, x 0 to 30, y 0 to 20"), "{text}");
-        assert!(matches!(run_tool(&mut g, "inspect", &json!({})).0, Entry::Refused(_)));
+        assert!(matches!(run_tool(&mut g, "inspect", &json!({})).entry, Entry::Refused(_)));
     }
 
     #[test]
@@ -524,7 +666,7 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
         for (ops, expected) in cases {
             let mut g = Graph::from_text(PLATE).unwrap();
             let before = g.to_text();
-            let (entry, text) = run_tool(&mut g, "patch", &json!({ "ops": ops }));
+            let ToolReply { entry, text, .. } = run_tool(&mut g, "patch", &json!({ "ops": ops }));
             assert!(matches!(entry, Entry::Refused(_)) && text.starts_with(expected), "{text}");
             assert_eq!(g.to_text(), before);
         }
@@ -538,7 +680,7 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
         assert_eq!(body["model"], "test-model");
         assert!(body["system"].as_str().unwrap().contains("Extrude(profile: Profile, height: Number = 1) -> S: Solid"));
         let tools: Vec<&str> = body["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(tools, ["write_graph", "patch", "add_node", "remove_node", "connect", "disconnect", "set_slider", "set_name", "check", "inspect"]);
+        assert_eq!(tools, ["write_graph", "patch", "add_node", "remove_node", "connect", "set_input", "disconnect", "set_slider", "set_name", "check", "inspect", "check_fit", "render"]);
         let prompt = last_message(&next)["content"].as_str().unwrap();
         assert!(prompt.starts_with("make it 8 thick\n\nCurrent graph:\nn0 = Slider"), "{prompt}");
         assert!(prompt.contains("n4 Extrude: solid, volume 3000"), "{prompt}");
@@ -562,6 +704,35 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
         assert!(matches!(&ai.log[..], [
             Entry::Prompt(_), Entry::Reply(_), Entry::Edit(_), Entry::Edit(_), Entry::Check(_), Entry::Reply(_), Entry::Check(_)
         ]), "{:#?}", ai.log);
+    }
+
+    #[test]
+    fn a_picture_goes_to_the_model_as_an_image() {
+        let mut g = Graph::from_text(PLATE).unwrap();
+        let mut ai = Assistant::new("m");
+        ai.start("does it look right?", &mut g);
+        let next = ai.receive(&mut g, &reply(vec![tool_use("t1", "render", json!({ "view": "top" }))]));
+        let content = &last_message(&next)["content"][0]["content"];
+        assert_eq!((content[0]["type"].as_str(), content[0]["source"]["media_type"].as_str()), (Some("image"), Some("image/png")));
+        assert!(content[1]["text"].as_str().unwrap().contains("View top: right is +x, up is +y"), "{}", content[1]);
+        assert!(matches!(ai.log.last(), Some(Entry::Check(t)) if !t.contains("iVBOR")));
+    }
+
+    #[test]
+    fn a_patch_can_use_its_own_names_in_formulas() {
+        let mut g = Graph::from_text(PLATE).unwrap();
+        let ops = json!([
+            { "op": "add_node", "type": "Slider", "as": "w" },
+            { "op": "add_node", "type": "Circle", "as": "hole" },
+            { "op": "set_input", "input": "hole.x", "formula": "w.N / 2 - (w.N + 0.5) * n3.N" },
+            { "op": "set_input", "input": "hole.y", "formula": -3 },
+        ]);
+        let reply = run_tool(&mut g, "patch", &json!({ "ops": ops }));
+        assert!(matches!(reply.entry, Entry::Edit(_)), "{}", reply.text);
+        let line = g.to_text().lines().find(|l| l.contains("Circle")).unwrap().to_string();
+        assert!(line.contains("(x=n5.N / 2 - (n5.N + 0.5) * n3.N, y=-3, radius=1)"), "{line}");
+        let reply = run_tool(&mut g, "set_input", &json!({ "input": "n6.x", "formula": "w.N" }));
+        assert!(matches!(reply.entry, Entry::Refused(_)) && reply.text.contains("should be a node's output"), "{}", reply.text);
     }
 
     #[test]

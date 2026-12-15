@@ -48,7 +48,10 @@ fn node_size(graph: &Graph, id: NodeId) -> Vec2 {
     let rows = ty.inputs().len().max(ty.outputs().len()) as f32;
     let slider = if ty.number_setting().is_some() { 30.0 } else { 0.0 };
     let title = node_title(graph, id).chars().count() as f32 * CHAR + 50.0;
-    Vec2::new(title.max(210.0), 45.0 + 24.0 * rows + slider)
+    // A formula is written out beside its input.
+    let formula = |p: usize| graph.formula(id, p).map_or(0, |f| f.chars().count());
+    let formulas = (0..ty.inputs().len()).map(formula).max().unwrap_or(0) as f32 * CHAR + 130.0;
+    Vec2::new(title.max(formulas).max(210.0), 45.0 + 24.0 * rows + slider)
 }
 
 /// The order a reader would meet the nodes in, walking back from each result
@@ -158,8 +161,31 @@ fn fit_transform(positions: &Positions, view: Rect) -> Option<TSTransform> {
     Some(TSTransform::new(view.center().to_vec2() - nodes.center().to_vec2() * scale, scale))
 }
 
-/// A node being renamed on the canvas: its id, and the text typed so far.
-pub type Renaming = Option<(NodeId, String)>;
+/// What is being typed on the canvas.
+pub struct Typing {
+    node: NodeId,
+    /// The input being set, or the node's name if `None`.
+    input: Option<usize>,
+    text: String,
+}
+
+/// Makes the canvas's wires match the graph's. Setting or clearing a formula
+/// can change several at once.
+fn mirror_wires(graph: &Graph, snarl: &mut Snarl<NodeId>) {
+    let on_canvas: HashMap<NodeId, egui_snarl::NodeId> = snarl.nodes_pos_ids().map(|(canvas, _, &id)| (id, canvas)).collect();
+    let wanted: HashSet<(OutPinId, InPinId)> = graph
+        .wires()
+        .iter()
+        .map(|w| (OutPinId { node: on_canvas[&w.from], output: w.out_port }, InPinId { node: on_canvas[&w.to], input: w.in_port }))
+        .collect();
+    let there: HashSet<(OutPinId, InPinId)> = snarl.wires().collect();
+    for &(from, to) in there.difference(&wanted) {
+        snarl.disconnect(from, to);
+    }
+    for &(from, to) in wanted.difference(&there) {
+        snarl.connect(from, to);
+    }
+}
 
 /// A node's title: its name, if it has one, then its type.
 fn node_title(graph: &Graph, id: NodeId) -> String {
@@ -173,9 +199,27 @@ pub struct GraphViewer<'a> {
     /// Why the last edit was rejected, for the status bar.
     pub message: &'a mut Option<String>,
     pub preview: &'a mut PreviewChoices,
-    pub renaming: &'a mut Renaming,
+    pub typing: &'a mut Option<Typing>,
     /// Set to the canvas area to bring every node into view this frame.
     pub fit: Option<Rect>,
+}
+
+impl GraphViewer<'_> {
+    /// Takes what was typed: a name, or an input's number or formula. Empty
+    /// text gives the input its default back.
+    fn typed(&mut self, snarl: &mut Snarl<NodeId>) {
+        let Some(Typing { node, input, text }) = self.typing.take() else { return };
+        let done = match input {
+            None => self.graph.set_label(node, &text),
+            Some(port) if text.trim().is_empty() => {
+                self.graph.disconnect(node, port);
+                Ok(())
+            }
+            Some(port) => self.graph.set_input(node, port, &text),
+        };
+        *self.message = done.err().map(|e| format!("Rejected: {e}"));
+        mirror_wires(self.graph, snarl);
+    }
 }
 
 impl SnarlViewer<NodeId> for GraphViewer<'_> {
@@ -203,11 +247,13 @@ impl SnarlViewer<NodeId> for GraphViewer<'_> {
     }
 
     fn show_input(&mut self, pin: &InPin, ui: &mut Ui, snarl: &mut Snarl<NodeId>) -> impl SnarlPin + 'static {
-        let port = self.graph.node_type(snarl[pin.id.node]).and_then(|t| t.inputs().get(pin.id.input).cloned());
+        let id = snarl[pin.id.node];
+        let port = self.graph.node_type(id).and_then(|t| t.inputs().get(pin.id.input).cloned());
         let Some(port) = port else { return PinInfo::circle() };
-        // An unwired input shows the default it falls back to.
-        match (&port.default, pin.remotes.is_empty()) {
-            (Some(d), true) => ui.label(format!("{} = {d}", port.name)),
+        // An input shows its formula, or if unwired the default it falls back to.
+        match (self.graph.formula(id, pin.id.input), &port.default, pin.remotes.is_empty()) {
+            (Some(formula), ..) => ui.label(format!("{} = {formula}", port.name)),
+            (None, Some(d), true) => ui.label(format!("{} = {d}", port.name)),
             _ => ui.label(port.name),
         };
         PinInfo::circle().with_fill(kind_color(port.kind))
@@ -228,19 +274,20 @@ impl SnarlViewer<NodeId> for GraphViewer<'_> {
 
     fn has_body(&mut self, node: &NodeId) -> bool {
         self.graph.node_type(*node).is_some_and(|t| t.number_setting().is_some()) || self.graph.error(*node).is_some()
-            || self.renaming.as_ref().is_some_and(|(id, _)| id == node)
+            || self.typing.as_ref().is_some_and(|t| t.node == *node)
     }
 
     fn show_body(&mut self, node: egui_snarl::NodeId, _: &[InPin], _: &[OutPin], ui: &mut Ui, snarl: &mut Snarl<NodeId>) {
         let id = snarl[node];
-        if let Some((_, text)) = self.renaming.as_mut().filter(|(renamed, _)| *renamed == id) {
-            let field = ui.add(egui::TextEdit::singleline(text).hint_text("name").desired_width(160.0));
-            // Enter or a click elsewhere keeps the name, Escape drops it.
+        if let Some(typing) = self.typing.as_mut().filter(|t| t.node == id) {
+            let hint = if typing.input.is_some() { "90 or n0.N / 2 - 5" } else { "name" };
+            let field = ui.add(egui::TextEdit::singleline(&mut typing.text).hint_text(hint).desired_width(160.0));
+            // Enter or a click elsewhere keeps the text, Escape drops it.
             if field.lost_focus() {
                 if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    *self.message = self.graph.set_label(id, text).err().map(|e| format!("Rejected: {e}"));
+                    self.typed(snarl);
                 }
-                *self.renaming = None;
+                *self.typing = None;
             } else if !field.has_focus() {
                 field.request_focus();
             }
@@ -280,21 +327,22 @@ impl SnarlViewer<NodeId> for GraphViewer<'_> {
         }
     }
 
-    fn disconnect(&mut self, from: &OutPin, to: &InPin, snarl: &mut Snarl<NodeId>) {
+    // Taking away one wire of a formula takes the formula, and so the others.
+    fn disconnect(&mut self, _: &OutPin, to: &InPin, snarl: &mut Snarl<NodeId>) {
         self.graph.disconnect(snarl[to.id.node], to.id.input);
-        snarl.disconnect(from.id, to.id);
+        mirror_wires(self.graph, snarl);
     }
 
     fn drop_inputs(&mut self, pin: &InPin, snarl: &mut Snarl<NodeId>) {
         self.graph.disconnect(snarl[pin.id.node], pin.id.input);
-        snarl.drop_inputs(pin.id);
+        mirror_wires(self.graph, snarl);
     }
 
     fn drop_outputs(&mut self, pin: &OutPin, snarl: &mut Snarl<NodeId>) {
         for remote in &pin.remotes {
             self.graph.disconnect(snarl[remote.node], remote.input);
         }
-        snarl.drop_outputs(pin.id);
+        mirror_wires(self.graph, snarl);
     }
 
     fn has_graph_menu(&mut self, _: Pos2, _: &mut Snarl<NodeId>) -> bool {
@@ -328,13 +376,21 @@ impl SnarlViewer<NodeId> for GraphViewer<'_> {
             }
         }
         if ui.button("Rename").clicked() {
-            *self.renaming = Some((id, self.graph.label(id).unwrap_or_default().to_string()));
+            *self.typing = Some(Typing { node: id, input: None, text: self.graph.label(id).unwrap_or_default().to_string() });
             ui.close();
+        }
+        let inputs = self.graph.node_type(id).map_or(Vec::new(), |t| t.inputs());
+        for (i, port) in inputs.iter().enumerate().filter(|(_, p)| p.kind == Kind::Number) {
+            if ui.button(format!("Set {}…", port.name)).clicked() {
+                *self.typing = Some(Typing { node: id, input: Some(i), text: self.graph.formula(id, i).unwrap_or_default() });
+                ui.close();
+            }
         }
         if ui.button("Remove").clicked() {
             self.preview.remove(&id);
             let _ = self.graph.remove_node(id);
             snarl.remove_node(node);
+            mirror_wires(self.graph, snarl);
             ui.close();
         }
     }
@@ -477,7 +533,7 @@ mod tests {
         // Rectangle's profile output into Volume's solid input: a type mismatch.
         let from = snarl.out_pin(OutPinId { node: canvas_node(&snarl, plate), output: 0 });
         let to = snarl.in_pin(InPinId { node: canvas_node(&snarl, volume), input: 0 });
-        GraphViewer { graph: &mut g, message: &mut message, preview: &mut PreviewChoices::new(), renaming: &mut None, fit: None }.connect(&from, &to, &mut snarl);
+        GraphViewer { graph: &mut g, message: &mut message, preview: &mut PreviewChoices::new(), typing: &mut None, fit: None }.connect(&from, &to, &mut snarl);
         assert!(message.as_deref().unwrap().contains("type mismatch"), "{message:?}");
         assert_eq!((g.wires().len(), snarl.wires().count()), (wires_before, canvas_before));
     }
@@ -494,12 +550,36 @@ mod tests {
         let from = snarl.out_pin(OutPinId { node: counted, output: 0 });
         let to = snarl.in_pin(InPinId { node: series, input: 2 });
         let before = g.wires().len();
-        GraphViewer { graph: &mut g, message: &mut message, preview: &mut PreviewChoices::new(), renaming: &mut None, fit: None }.connect(&from, &to, &mut snarl);
+        GraphViewer { graph: &mut g, message: &mut message, preview: &mut PreviewChoices::new(), typing: &mut None, fit: None }.connect(&from, &to, &mut snarl);
         assert_eq!(message, None);
         assert_eq!(g.wires().len(), before, "the old wire was replaced, not added to");
         assert_eq!(snarl.wires().count(), g.wires().len());
         assert_eq!(snarl.in_pin(InPinId { node: series, input: 2 }).remotes, vec![OutPinId { node: counted, output: 0 }]);
         g.evaluate();
         assert_eq!(g.output(named(&g, "Series"), 0).len(), 5);
+    }
+
+    #[test]
+    fn formulas_typed_on_the_canvas_show_as_wires() {
+        let mut g = Graph::from_text("n0 = Slider(value=4, range=0..9)\nn1 = Slider(value=3, range=0..9)\nn2 = Rectangle()").unwrap();
+        let mut snarl = snarl_from_graph(&g, &Default::default());
+        let rectangle = canvas_node(&snarl, NodeId(2));
+        let mut message = None;
+        let mut typed = |g: &mut Graph, snarl: &mut Snarl<NodeId>, text: &str| {
+            let mut typing = Some(Typing { node: NodeId(2), input: Some(0), text: text.into() });
+            GraphViewer { graph: g, message: &mut message, preview: &mut PreviewChoices::new(), typing: &mut typing, fit: None }.typed(snarl);
+            message.take()
+        };
+        assert_eq!(typed(&mut g, &mut snarl, "n0.N + n1.N"), None);
+        assert_eq!((g.wires().len(), snarl.wires().count()), (2, 2));
+        // Refused: the old formula stays.
+        assert!(typed(&mut g, &mut snarl, "n0.N +").unwrap().contains("Rejected"));
+        assert_eq!((g.formula(NodeId(2), 0).as_deref(), snarl.wires().count()), (Some("n0.N + n1.N"), 2));
+        // Cutting one of its wires removes the formula and the other wire.
+        let to = snarl.in_pin(InPinId { node: rectangle, input: 0 });
+        let from = snarl.out_pin(to.remotes[0]);
+        let mut message = None;
+        GraphViewer { graph: &mut g, message: &mut message, preview: &mut PreviewChoices::new(), typing: &mut None, fit: None }.disconnect(&from, &to, &mut snarl);
+        assert_eq!((g.formula(NodeId(2), 0), g.wires().len(), snarl.wires().count()), (None, 0, 0));
     }
 }

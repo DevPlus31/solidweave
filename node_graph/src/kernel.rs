@@ -13,6 +13,10 @@ use std::rc::Rc;
 use usd_brep::BrepArray;
 use usd_brep::convert::{ExportOptions, from_mini_brep};
 
+/// What `Kernel::boolean` says when nothing is left: not a failure, but there
+/// is no solid to return.
+pub const EMPTY_RESULT: &str = "the result is empty";
+
 /// A closed solid owned by some kernel.
 pub trait Solid: fmt::Debug {
     fn volume(&self) -> f64;
@@ -55,7 +59,7 @@ pub trait Kernel {
     fn translate(&self, _solid: &dyn Solid, _by: Vec3) -> Result<Rc<dyn Solid>, String> {
         Err(format!("the {} kernel cannot move solids", self.name()))
     }
-    /// `a` op `b`, for solids this kernel made.
+    /// `a` op `b`, for solids this kernel made. `EMPTY_RESULT` if nothing is left.
     fn boolean(&self, _a: &dyn Solid, _b: &dyn Solid, _op: BooleanOp) -> Result<Rc<dyn Solid>, String> {
         Err(format!("the {} kernel cannot do booleans", self.name()))
     }
@@ -126,7 +130,7 @@ impl Kernel for MiniBrep {
 
     fn boolean(&self, a: &dyn Solid, b: &dyn Solid, op: BooleanOp) -> Result<Rc<dyn Solid>, String> {
         let r = own(a)?.boolean(own(b)?, op).map_err(|e| e.to_string())?;
-        if r.shells.is_empty() { Err("the result is empty".into()) } else { Ok(Rc::new(r)) }
+        if r.shells.is_empty() { Err(EMPTY_RESULT.into()) } else { Ok(Rc::new(r)) }
     }
 }
 

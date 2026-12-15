@@ -25,7 +25,10 @@ pub enum Command {
     RemoveNode { node: NodeId },
     /// Wires `from.output` into `to.input`, replacing any wire already there.
     Connect { from: NodeId, output: String, to: NodeId, input: String },
-    /// Removes the wire into `node.input`, which goes back to its default.
+    /// Sets an input to what the text form would say: a constant (`90`), a
+    /// formula (`n0.N / 2 - 5`) or another node's output.
+    SetInput { node: NodeId, input: String, value: String },
+    /// Removes the wire or formula of `node.input`, which goes back to its default.
     Disconnect { node: NodeId, input: String },
     /// Sets a Slider's value and, if given, its (min, max) range first.
     SetSlider { node: NodeId, value: f64, range: Option<(f64, f64)> },
@@ -57,9 +60,14 @@ impl Graph {
                 self.connect(*from, out, *to, inp).map_err(|e| format!("cannot wire n{}.{output} into n{}.{input}: {e}", from.0, to.0))?;
                 Ok(format!("wired n{}.{output} into n{}.{input}", from.0, to.0))
             }
+            Command::SetInput { node, input, value } => {
+                let inp = port_index(&self.type_of(*node)?.inputs(), input, *node, "input")?;
+                self.set_input(*node, inp, value).map_err(|e| format!("cannot set n{}.{input} to {value}: {e}", node.0))?;
+                Ok(format!("set n{}.{input} = {}", node.0, self.formula(*node, inp).unwrap_or_else(|| value.trim().to_string())))
+            }
             Command::Disconnect { node, input } => {
                 let inp = port_index(&self.type_of(*node)?.inputs(), input, *node, "input")?;
-                if !self.wires().iter().any(|w| w.to == *node && w.in_port == inp) {
+                if !self.is_set(*node, inp) {
                     return Ok(format!("n{}.{input} had no wire", node.0));
                 }
                 self.disconnect(*node, inp);
@@ -116,7 +124,7 @@ impl Graph {
             let made_nothing = (0..ty.outputs().len()).all(|o| self.output(id, o).is_empty());
             for p in ty.inputs().iter().filter(|p| made_nothing && p.default.is_none()) {
                 let port = ty.inputs().iter().position(|q| q.name == p.name).expect("own port");
-                if !self.wires().iter().any(|w| w.to == id && w.in_port == port) {
+                if !self.is_set(id, port) {
                     report.problems.push(format!("{at}: input '{}' is not connected, so the node makes nothing", p.name));
                 }
             }
@@ -160,7 +168,7 @@ impl Graph {
     }
 
     /// How reports call a live node: `n4 Extrude`, or `n4 Extrude "hull"`.
-    fn title(&self, id: NodeId) -> String {
+    pub(crate) fn title(&self, id: NodeId) -> String {
         let ty = self.node_type(id).expect("live node").name();
         self.label(id).map_or_else(|| format!("n{} {ty}", id.0), |l| format!("n{} {ty} \"{l}\"", id.0))
     }
@@ -285,7 +293,7 @@ fn port_index(ports: &[Port], name: &str, node: NodeId, what: &str) -> Result<us
 }
 
 /// A number with at most 4 decimals and no trailing zeros.
-fn num(x: f64) -> String {
+pub(crate) fn num(x: f64) -> String {
     let s = format!("{x:.4}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s == "-0" { "0".into() } else { s.into() }

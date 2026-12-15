@@ -10,4 +10,5 @@ pub mod document;
 pub mod mcp;
 pub mod measure;
 pub mod prompts;
+pub mod render;
 pub mod revision;

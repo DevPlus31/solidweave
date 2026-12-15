@@ -15,7 +15,7 @@
 //!    middle of straight edges, group faces into shells, and validate.
 
 use crate::{Brep, BrepError, Face, Surface, Vec3, VertexId};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BooleanOp {
@@ -359,7 +359,9 @@ fn rebuild(polygons: Vec<Polygon>, tol: f64) -> Result<Brep, BooleanError> {
     //    are interior; the rest bound the merged faces.
     let mut regions: Vec<Region> = Vec::new();
     for (g, plane) in planes.iter().enumerate() {
-        let mut edges: HashMap<(usize, usize), i32> = HashMap::new();
+        // Sorted, as are the loops' starts below: the order of a hash map changes
+        // from run to run, and the same boolean must give the same solid.
+        let mut edges: BTreeMap<(usize, usize), i32> = BTreeMap::new();
         for (_, ids) in polys.iter().filter(|(pg, _)| *pg == g) {
             for k in 0..ids.len() {
                 let (a, b) = (ids[k], ids[(k + 1) % ids.len()]);
@@ -464,7 +466,7 @@ fn rebuild(polygons: Vec<Polygon>, tol: f64) -> Result<Brep, BooleanError> {
 /// leave one vertex (two loops touching at a corner), takes the sharpest
 /// right turn, which keeps the loops apart.
 fn chain_loops(edges: Vec<(usize, usize)>, pool: &[Vec3], n: Vec3) -> Result<Vec<Vec<usize>>, BooleanError> {
-    let mut out: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut out: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for &(a, b) in &edges {
         out.entry(a).or_default().push(b);
     }
@@ -689,5 +691,22 @@ mod tests {
         // A quarter of the rod is inside the cube.
         let both = b.boolean(&c, BooleanOp::Union).unwrap();
         assert!((both.volume() - (1.0 + 0.75 * std::f64::consts::PI)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_same_boolean_gives_the_same_solid_every_time() {
+        // Faces with several holes, a wall between pockets, and a round hole
+        // through it all, so that both flat and curved booleans run.
+        let build = || {
+            let mut b = cube(0.0, 0.0, 0.0, 40.0, 30.0, 10.0);
+            for (x, y, depth) in [(3.0, 3.0, 4.0), (15.0, 3.0, 20.0), (3.0, 15.0, 4.0), (15.0, 15.0, 20.0)] {
+                b = b.boolean(&cube(x, y, 10.0 - depth, 9.0, 9.0, 20.0), BooleanOp::Difference).unwrap();
+            }
+            b = b.boolean(&Brep::make_cylinder(Vec3::new(32.0, 15.0, -1.0), 4.0, 12.0), BooleanOp::Difference).unwrap();
+            // To the last bit, and in the same order.
+            format!("{:?} {:?} {:?} {:?}", b.vertices, b.edges, b.faces, b.shells)
+        };
+        let first = build();
+        assert!((0..10).all(|_| build() == first));
     }
 }

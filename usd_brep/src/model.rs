@@ -15,6 +15,7 @@
 //! Every face has two faceuses (one per side), and every edgeuse is a
 //! top/bottom mated pair linked radially around its edge.
 
+use crate::usdc;
 use crate::usda::{self, Lit, Prim};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -265,6 +266,10 @@ pub struct BrepArray {
     pub spheres: Spheres,
     pub tori: Tori,
 
+    /// Material subsets, when read from a file. They are checked but not
+    /// written back.
+    pub subsets: Vec<GeomSubset>,
+
     /// What was authored in the source file: attribute name → declared type.
     /// Empty for BrepArrays built in code.
     pub authored: BTreeMap<String, String>,
@@ -281,6 +286,10 @@ pub trait AttrData {
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    /// The first entry holding NaN or an infinity.
+    fn first_non_finite(&self) -> Option<usize> {
+        None
     }
 }
 
@@ -326,6 +335,9 @@ impl AttrData for Vec<f64> {
     }
     fn write(&self, out: &mut String) {
         write_list(out, self, |o, v| o.push_str(&usda::fmt_f64(*v)));
+    }
+    fn first_non_finite(&self) -> Option<usize> {
+        self.iter().position(|v| !v.is_finite())
     }
     fn len(&self) -> usize {
         Vec::len(self)
@@ -391,6 +403,9 @@ impl AttrData for Vec<V3> {
             let _ = write!(o, "({}, {}, {})", usda::fmt_f64(p[0]), usda::fmt_f64(p[1]), usda::fmt_f64(p[2]));
         });
     }
+    fn first_non_finite(&self) -> Option<usize> {
+        self.iter().position(|p| p.iter().any(|v| !v.is_finite()))
+    }
     fn len(&self) -> usize {
         Vec::len(self)
     }
@@ -405,6 +420,9 @@ impl AttrData for Vec<V2> {
         write_list(out, self, |o, p| {
             let _ = write!(o, "({}, {})", usda::fmt_f64(p[0]), usda::fmt_f64(p[1]));
         });
+    }
+    fn first_non_finite(&self) -> Option<usize> {
+        self.iter().position(|p| p.iter().any(|v| !v.is_finite()))
     }
     fn len(&self) -> usize {
         Vec::len(self)
@@ -578,6 +596,61 @@ impl BrepArray {
     pub(crate) fn visit_lens(&self, f: &mut dyn FnMut(&'static str, usize)) {
         self.visit(&mut |spec, data| f(spec.name, data.len()));
     }
+
+    /// Calls `f(attribute name, index)` for the first NaN or infinity in each
+    /// attribute that has one.
+    pub(crate) fn visit_non_finite(&self, f: &mut dyn FnMut(&'static str, usize)) {
+        self.visit(&mut |spec, data| {
+            if let Some(i) = data.first_non_finite() {
+                f(spec.name, i);
+            }
+        });
+    }
+}
+
+/// A `GeomSubset` under a BrepArray: the faces or Breps that share a material.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GeomSubset {
+    pub name: String,
+    /// `face` (the default) or `brep`.
+    pub element_type: String,
+    pub indices: Vec<i64>,
+    /// Paths bound with `material:binding`.
+    pub materials: Vec<String>,
+    /// Those of `materials` with no prim in the file. Left empty when the file
+    /// pulls in other files, which may hold them.
+    pub missing_materials: Vec<String>,
+}
+
+impl GeomSubset {
+    /// `None` when the prim is not a subset or lists no indices.
+    fn from_prim(prim: &Prim) -> Option<Self> {
+        if prim.type_name.as_deref() != Some("GeomSubset") {
+            return None;
+        }
+        let value = |name: &str| prim.attr(name).and_then(|a| a.value.as_ref());
+        let indices = match value("indices")? {
+            Lit::List(items) => items.iter().filter_map(Lit::as_f64).map(|v| v as i64).collect(),
+            _ => return None,
+        };
+        let element_type = match value("elementType") {
+            Some(Lit::Str(s)) => s.clone(),
+            _ => "face".into(),
+        };
+        let targets = match value("material:binding") {
+            Some(Lit::List(items)) => items.as_slice(),
+            Some(one) => std::slice::from_ref(one),
+            None => &[],
+        };
+        let path = |l: &Lit| if let Lit::Path(p) = l { Some(usda::absolute_path(&prim.path, p)) } else { None };
+        Some(GeomSubset {
+            name: prim.name.clone(),
+            element_type,
+            indices,
+            materials: targets.iter().filter_map(path).collect(),
+            missing_materials: Vec::new(),
+        })
+    }
 }
 
 pub fn attr_spec(name: &str) -> Option<&'static AttrSpec> {
@@ -597,6 +670,7 @@ impl BrepArray {
             name: prim.name.clone(),
             path: prim.path.clone(),
             api_schemas: prim.api_schemas.clone(),
+            subsets: prim.children.iter().filter_map(GeomSubset::from_prim).collect(),
             ..Default::default()
         };
         let mut authored = BTreeMap::new();
@@ -617,13 +691,35 @@ impl BrepArray {
 
     /// Read every BrepArray prim from USDA text.
     pub fn read_all(usda_text: &str) -> Result<Vec<BrepArray>, usda::ParseError> {
-        let layer = usda::parse(usda_text)?;
-        Ok(layer
-            .all_prims()
-            .into_iter()
-            .filter(|p| p.type_name.as_deref() == Some("BrepArray"))
-            .map(BrepArray::from_prim)
-            .collect())
+        Ok(Self::from_layer(&usda::parse(usda_text)?))
+    }
+
+    /// Read every BrepArray prim from a file's bytes, `.usda` text or binary
+    /// `.usdc`. A `.usd` file may be either.
+    pub fn read_bytes(bytes: &[u8]) -> Result<Vec<BrepArray>, String> {
+        if bytes.starts_with(usdc::MAGIC) {
+            return Ok(Self::from_layer(&usdc::parse(bytes).map_err(|e| e.to_string())?));
+        }
+        let text = std::str::from_utf8(bytes).map_err(|_| "neither .usda text nor a .usdc file".to_string())?;
+        Self::read_all(text).map_err(|e| e.to_string())
+    }
+
+    /// Every BrepArray prim of a parsed layer.
+    pub fn from_layer(layer: &usda::Layer) -> Vec<BrepArray> {
+        let prims = layer.all_prims();
+        let paths: BTreeSet<&str> = prims.iter().map(|p| p.path.as_str()).collect();
+        let arrays = prims.iter().filter(|p| p.type_name.as_deref() == Some("BrepArray"));
+        arrays
+            .map(|prim| {
+                let mut b = BrepArray::from_prim(prim);
+                if !layer.uses_other_files {
+                    for s in &mut b.subsets {
+                        s.missing_materials = s.materials.iter().filter(|m| !paths.contains(m.as_str())).cloned().collect();
+                    }
+                }
+                b
+            })
+            .collect()
     }
 
     /// API schemas the data needs (rule BA_583) plus any already applied.
@@ -724,6 +820,12 @@ pub fn layer_to_usda(breps: &[BrepArray]) -> String {
         b.write_prim(&mut s);
     }
     s
+}
+
+/// The same layer as [`layer_to_usda`] gives, as a binary `.usdc` file.
+pub fn layer_to_usdc(breps: &[BrepArray]) -> Vec<u8> {
+    let layer = usda::parse(&layer_to_usda(breps)).expect("our own text parses");
+    usdc::write(&layer).expect("every schema type can be written")
 }
 
 fn curve_api(t: &CurveType, instance_prefix: &str) -> Option<String> {

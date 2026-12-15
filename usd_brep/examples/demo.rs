@@ -19,6 +19,28 @@ fn machined_block() -> Brep {
     hole.boolean(&cube(32.0, 5.0, 20.0, 24.0, 6.0, 10.0), BooleanOp::Union).unwrap()
 }
 
+/// Booleans with curved faces: a counterbored hole, a slot with round ends
+/// through the plate, a ball pocket, a boss, and a post that sticks out of
+/// the side, so that its wall is cut to less than a whole turn part way up.
+fn drilled_block() -> Brep {
+    let at = Vec3::new;
+    let rod = |x, y, z, r, h| Brep::make_cylinder(at(x, y, z), r, h);
+    let slot = Brep::make_box(at(35.0, 8.0, -1.0), 12.0, 6.0, 30.0)
+        .boolean(&rod(35.0, 11.0, -1.0, 3.0, 30.0), BooleanOp::Union)
+        .and_then(|s| s.boolean(&rod(47.0, 11.0, -1.0, 3.0, 30.0), BooleanOp::Union))
+        .unwrap();
+    let steps = [
+        (rod(12.0, 12.0, -1.0, 3.0, 30.0), BooleanOp::Difference),
+        (rod(12.0, 12.0, 14.0, 6.0, 30.0), BooleanOp::Difference),
+        (slot, BooleanOp::Difference),
+        (Brep::make_sphere(at(45.0, 28.0, 20.0), 6.0), BooleanOp::Difference),
+        (rod(15.0, 30.0, 20.0, 5.0, 8.0), BooleanOp::Union),
+        (rod(60.0, 25.0, 5.0, 4.0, 20.0), BooleanOp::Union),
+    ];
+    let block = Brep::make_box(at(0.0, 0.0, 0.0), 60.0, 40.0, 20.0);
+    steps.iter().fold(block, |b, (tool, op)| b.boolean(tool, *op).unwrap())
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let out_dir = args.next().unwrap_or_else(|| ".".into());
@@ -32,6 +54,8 @@ fn main() {
             Vec3::new(20.0 * a.cos(), 20.0 * a.sin(), 0.0)
         })
         .collect();
+    let cube = |min: f64, size: f64| Brep::make_box(Vec3::new(min, min, min), size, size, size);
+    let hollow = cube(0.0, 20.0).boolean(&cube(4.0, 12.0), BooleanOp::Difference).unwrap();
     let solids = [
         ("Box", Brep::make_box(Vec3::new(0.0, 0.0, 0.0), 20.0, 10.0, 5.0)),
         ("LBracket", Brep::extrude_polygon(&[p(0.0, 0.0), p(30.0, 0.0), p(30.0, 5.0), p(5.0, 5.0), p(5.0, 25.0), p(0.0, 25.0)], 12.0)),
@@ -53,6 +77,48 @@ fn main() {
         // A turned part: shaft, chamfered collar and a bored hole (genus 1).
         ("TurnedPart", Brep::revolve(&[[4.0, 0.0], [12.0, 0.0], [12.0, 6.0], [10.0, 8.0], [7.0, 8.0], [7.0, 30.0], [4.0, 30.0]])),
         ("MachinedBlock", machined_block()),
+        ("DrilledBlock", drilled_block()),
+        ("Lens", {
+            let rod = |x| Brep::make_cylinder(Vec3::new(x, 0.0, 0.0), 10.0, 5.0);
+            rod(0.0).boolean(&rod(12.0), BooleanOp::Intersection).unwrap()
+        }),
+        ("TwoBalls", {
+            let ball = |x| Brep::make_sphere(Vec3::new(x, 0.0, 0.0), 10.0);
+            ball(0.0).boolean(&ball(12.0), BooleanOp::Union).unwrap()
+        }),
+        // Ellipses, and edges where curved faces cross.
+        ("SlantedHole", {
+            let drill = Brep::make_cylinder(Vec3::new(0.0, 0.0, -30.0), 4.0, 60.0).rotated(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 0.5);
+            Brep::make_box(Vec3::new(-15.0, -15.0, -5.0), 30.0, 30.0, 10.0).boolean(&drill, BooleanOp::Difference).unwrap()
+        }),
+        ("PipeTee", {
+            let rod = |r| Brep::make_cylinder(Vec3::new(0.0, 0.0, -20.0), r, 40.0);
+            let across = |r| rod(r).rotated(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), std::f64::consts::FRAC_PI_2);
+            let cut = |a: Brep, b, op| a.boolean(&b, op).unwrap();
+            cut(cut(cut(rod(8.0), across(5.0), BooleanOp::Union), rod(6.0), BooleanOp::Difference), across(3.5), BooleanOp::Difference)
+        }),
+        ("DrilledBall", {
+            let drill = Brep::make_cylinder(Vec3::new(3.0, 2.0, -20.0), 3.0, 40.0);
+            Brep::make_sphere(Vec3::new(0.0, 0.0, 0.0), 10.0).boolean(&drill, BooleanOp::Difference).unwrap()
+        }),
+        ("DrilledRing", {
+            let drill = Brep::make_cylinder(Vec3::new(19.0, 0.0, -20.0), 2.0, 40.0);
+            Brep::make_torus(Vec3::new(0.0, 0.0, 0.0), 20.0, 5.0).boolean(&drill, BooleanOp::Difference).unwrap()
+        }),
+        ("CutCone", {
+            let half = Brep::make_box(Vec3::new(3.0, -50.0, -50.0), 100.0, 100.0, 100.0);
+            Brep::revolve(&[[0.0, 0.0], [10.0, 0.0], [0.0, 25.0]]).boolean(&half, BooleanOp::Difference).unwrap()
+        }),
+        ("HalfRing", {
+            let half_space = Brep::make_box(Vec3::new(-50.0, 0.0, -50.0), 100.0, 100.0, 100.0);
+            Brep::make_torus(Vec3::new(0.0, 0.0, 0.0), 20.0, 5.0).boolean(&half_space, BooleanOp::Intersection).unwrap()
+        }),
+        ("HollowBox", hollow.clone()),
+        // Two pieces: the hollow box, and a hollow box inside its hollow.
+        ("NestedBoxes", hollow.boolean(&cube(6.0, 8.0).boolean(&cube(8.0, 4.0), BooleanOp::Difference).unwrap(), BooleanOp::Union).unwrap()),
+        ("ConeWedge", Brep::revolve_part(&[[0.0, 0.0], [10.0, 0.0], [0.0, 25.0]], 1.0)),
+        ("TurnedPart270", Brep::revolve_part(&[[4.0, 0.0], [12.0, 0.0], [12.0, 6.0], [10.0, 8.0], [7.0, 8.0], [7.0, 30.0], [4.0, 30.0]], 1.5 * std::f64::consts::PI)),
+        ("Elbow", Brep::make_torus_part(Vec3::new(0.0, 0.0, 0.0), 20.0, 5.0, std::f64::consts::FRAC_PI_2)),
         ("DiamondCut", {
             let s = 20.0 * 2.0_f64.sqrt();
             let diamond = Brep::extrude_polygon(&[p(0.0, -s), p(s, 0.0), p(0.0, s), p(-s, 0.0)], 30.0);

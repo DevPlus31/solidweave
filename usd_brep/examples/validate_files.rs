@@ -1,4 +1,4 @@
-//! Validate every BrepArray in the given .usda files.
+//! Validate every BrepArray in the given .usda and .usdc files.
 //! `--json ROOT` prints {relative file: {breps, codes}} for comparison scripts.
 use std::collections::BTreeSet;
 use usd_brep::{BrepArray, validate::{self, Severity}};
@@ -13,10 +13,9 @@ fn main() {
     };
     let mut entries = Vec::new();
     for path in &args {
-        let text = std::fs::read_to_string(path).unwrap();
-        let breps = match BrepArray::read_all(&text) {
+        let breps = match BrepArray::read_bytes(&std::fs::read(path).unwrap()) {
             Ok(b) => b,
-            Err(e) => { eprintln!("{path}: parse error {e}"); continue; }
+            Err(e) => { eprintln!("{path}: {e}"); continue; }
         };
         let mut codes = BTreeSet::new();
         for b in &breps {

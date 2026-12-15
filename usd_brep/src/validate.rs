@@ -16,6 +16,8 @@
 // `!(x > 0.0)` is deliberate: it also rejects NaN, which `x <= 0.0` would accept.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+mod consistency;
+
 use crate::model::*;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -45,6 +47,8 @@ impl fmt::Display for Issue {
 pub fn validate(b: &BrepArray) -> Vec<Issue> {
     let mut v = Checker { b, out: Vec::new(), from_file: !b.path.is_empty(), lens: b.attr_lens() };
     v.data_types();
+    v.angular_ranges();
+    v.minimum_counts();
     v.authorship();
     v.brep_level();
     v.topology_sizes();
@@ -60,6 +64,7 @@ pub fn validate(b: &BrepArray) -> Vec<Issue> {
     v.points();
     v.required_apis();
     v.schema_consistency();
+    v.consistency();
     v.geometric_extras();
     v.out
 }
@@ -355,6 +360,73 @@ impl Checker<'_> {
                 if r.len() == 2 && !(r[0] <= r[1]) {
                     self.fail(code, format!("{name} of item {e}: [{}, {}] is not ordered", r[0], r[1]));
                 }
+            }
+        }
+    }
+
+    /// Angles cover at most one turn (BA_560–BA_565 faces, BA_570/BA_571
+    /// edges), a circle or ellipse edge's range ends in its first turn
+    /// (BA_630), and v runs upwards on cylinders and cones (BA_640).
+    fn angular_ranges(&mut self) {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        const TOL: f64 = 1e-6;
+        let b = self.b;
+        for (f, (kind, r)) in b.face_surface_type.iter().zip(b.face_range.as_chunks::<2>().0).enumerate() {
+            let ([u0, v0], [u1, v1]) = (r[0], r[1]);
+            let (u_code, name) = match kind {
+                SurfaceType::Sphere => ("BA_560", "sphere"),
+                SurfaceType::Cylinder => ("BA_562", "cylinder"),
+                SurfaceType::Cone => ("BA_563", "cone"),
+                SurfaceType::Torus => ("BA_564", "torus"),
+                _ => continue,
+            };
+            if u1 - u0 > TAU + TOL {
+                self.fail(u_code, format!("{name} face {f}: U range [{u0}, {u1}] is more than a full turn"));
+            }
+            match kind {
+                SurfaceType::Sphere if v0 < -FRAC_PI_2 - TOL || v1 > FRAC_PI_2 + TOL => {
+                    self.fail("BA_561", format!("sphere face {f}: V range [{v0}, {v1}] passes a pole (±π/2)"));
+                }
+                SurfaceType::Torus if v1 - v0 > TAU + TOL => {
+                    self.fail("BA_565", format!("torus face {f}: V range [{v0}, {v1}] is more than a full turn"));
+                }
+                SurfaceType::Cylinder | SurfaceType::Cone if v0 > v1 => {
+                    self.fail("BA_640", format!("{name} face {f}: V range [{v0}, {v1}] is not ordered"));
+                }
+                _ => {}
+            }
+        }
+        for (name, kinds, ranges) in
+            [("edge", &b.edge_curve_type, &b.edge_range), ("wireEdge", &b.wire_edge_curve_type, &b.wire_edge_range)]
+        {
+            for (e, (kind, r)) in kinds.iter().zip(ranges.as_chunks::<2>().0).enumerate() {
+                let code = match kind {
+                    CurveType::Circle => "BA_570",
+                    CurveType::Ellipse => "BA_571",
+                    _ => continue,
+                };
+                if r[1] - r[0] > TAU + TOL {
+                    self.fail(code, format!("{name} {e}: range [{}, {}] is more than a full turn", r[0], r[1]));
+                }
+                if name == "edge" && (r[1] < -TOL || r[1] > TAU + TOL) {
+                    self.fail("BA_630", format!("{name} {e}: range ends at {}, outside (0, 2π]", r[1]));
+                }
+            }
+        }
+    }
+
+    /// Every Brep has a region, every region a shell (BA_700, BA_701), and
+    /// every shell some content (BA_702).
+    fn minimum_counts(&mut self) {
+        let b = self.b;
+        for (code, name, counts) in [("BA_700", "brep:regionCount", &b.region_count), ("BA_701", "region:shellCount", &b.region_shell_count)] {
+            for (i, _) in counts.iter().enumerate().filter(|(_, c)| **c == 0) {
+                self.fail(code, format!("{name}[{i}] is 0, expected at least 1"));
+            }
+        }
+        for (s, (faces, wires)) in b.shell_faceuse_count.iter().zip(&b.shell_wire_edge_count).enumerate() {
+            if *faces == 0 && *wires == 0 && b.shell_point_type.get(s) != Some(&ShellPointType::BrepPoint) {
+                self.warn("BA_702", format!("shell {s} has no faces, wire edges or point"));
             }
         }
     }
@@ -933,7 +1005,8 @@ impl Checker<'_> {
                 }
             }
         }
-        // RS_002: vertex positions agree with the ends of line, circle and NURBS edge curves.
+        // RS_002: vertex positions agree with the ends of NURBS edge curves
+        // (BA_600–BA_602 cover the other kinds).
         let tol = b.intersect_tol_3d.iter().cloned().fold(0.0, f64::max).max(1e-7) * 10.0;
         let slots = b.edge_curve_slots();
         let mut nurbs_offsets = Vec::new();
@@ -947,25 +1020,6 @@ impl Checker<'_> {
             let (Some(&[vs, ve]), Some(r)) = (b.edge_vertex_indices.get(e), b.edge_range.get(2 * e..2 * e + 2)) else { continue };
             let (Some(&ps), Some(&pe)) = (b.vertex_points.get(vs as usize), b.vertex_points.get(ve as usize)) else { continue };
             let ends = match ty {
-                CurveType::Line => match (b.edge_lines.origin.get(*slot), b.edge_lines.direction.get(*slot)) {
-                    (Some(o), Some(d)) => Some((
-                        [o[0] + r[0] * d[0], o[1] + r[0] * d[1], o[2] + r[0] * d[2]],
-                        [o[0] + r[1] * d[0], o[1] + r[1] * d[1], o[2] + r[1] * d[2]],
-                    )),
-                    _ => None,
-                },
-                CurveType::Circle => {
-                    let c = &b.edge_circles;
-                    match (c.center.get(*slot), c.axis.get(*slot), c.ref_direction.get(*slot), c.radius.get(*slot)) {
-                        (Some(o), Some(a), Some(x), Some(&rad)) => {
-                            // C(t) = center + radius (cos t · ref + sin t · (axis × ref))
-                            let y = cross3(*a, *x);
-                            let at = |t: f64| [0, 1, 2].map(|k| o[k] + rad * (t.cos() * x[k] + t.sin() * y[k]));
-                            Some((at(r[0]), at(r[1])))
-                        }
-                        _ => None,
-                    }
-                }
                 CurveType::Nurbs => {
                     let c = &b.edge_nurbs;
                     nurbs_offsets.get(*slot).and_then(|&(cv, kn)| {

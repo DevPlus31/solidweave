@@ -45,7 +45,12 @@ impl Lit {
 #[derive(Debug, Clone, Default)]
 pub struct Layer {
     pub default_prim: Option<String>,
+    pub meters_per_unit: Option<f64>,
+    pub up_axis: Option<String>,
     pub prims: Vec<Prim>,
+    /// The layer has sublayers, references or payloads, which are not
+    /// followed: prims it mentions may be defined elsewhere.
+    pub uses_other_files: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -83,6 +88,24 @@ impl Prim {
             c.walk(out);
         }
     }
+}
+
+/// `path` as an absolute path, when it is written relative to the prim `base`.
+pub fn absolute_path(base: &str, path: &str) -> String {
+    if path.starts_with('/') {
+        return path.to_string();
+    }
+    let mut parts: Vec<&str> = base.split('/').filter(|p| !p.is_empty()).collect();
+    for part in path.split('/') {
+        match part {
+            ".." => {
+                parts.pop();
+            }
+            "" | "." => {}
+            name => parts.push(name),
+        }
+    }
+    format!("/{}", parts.join("/"))
 }
 
 impl Layer {
@@ -287,6 +310,7 @@ impl<'a> Lexer<'a> {
 // ───────────────────────────── Parser ─────────────────────────────
 
 struct Parser {
+    uses_other_files: bool,
     toks: Vec<(Tok, usize)>,
     pos: usize,
 }
@@ -430,6 +454,9 @@ impl Parser {
                     if LIST_OPS.contains(&key.as_str()) && matches!(self.peek(), Some(Tok::Ident(_))) {
                         key = self.ident()?;
                     }
+                    if matches!(key.as_str(), "references" | "payload" | "subLayers") {
+                        self.uses_other_files = true;
+                    }
                     if self.eat_punct('=') {
                         out.push((key, self.value()?));
                     }
@@ -559,14 +586,16 @@ pub fn parse(text: &str) -> Result<Layer, ParseError> {
     while let Some(t) = lx.next()? {
         toks.push(t);
     }
-    let mut p = Parser { toks, pos: 0 };
+    let mut p = Parser { toks, pos: 0, uses_other_files: false };
     let mut layer = Layer::default();
     if p.is_punct('(') {
         for (k, v) in p.metadata()? {
-            if k == "defaultPrim"
-                && let Lit::Str(s) = v {
-                    layer.default_prim = Some(s);
-                }
+            match (k.as_str(), v) {
+                ("defaultPrim", Lit::Str(s)) => layer.default_prim = Some(s),
+                ("upAxis", Lit::Str(s)) => layer.up_axis = Some(s),
+                ("metersPerUnit", v) => layer.meters_per_unit = v.as_f64(),
+                _ => {}
+            }
         }
     }
     while p.peek().is_some() {
@@ -578,6 +607,7 @@ pub fn parse(text: &str) -> Result<Layer, ParseError> {
             other => return p.err(format!("expected prim at layer root, found {other:?}")),
         }
     }
+    layer.uses_other_files = p.uses_other_files;
     Ok(layer)
 }
 

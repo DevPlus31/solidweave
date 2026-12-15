@@ -291,6 +291,8 @@ How graphs work:
 wired from another node's output (`n2.R`) or left at its default.
 - Every number comes from a Slider, so the user can adjust it later. Add a Slider, set its value and a \
 sensible range with set_slider, and wire it in. Inputs left at their default show the default.
+- Name every Slider after what it sets, and each finished part after what it is, with set_name or in the text form: \
+`n3 = Slider(name=\"plate thickness\", value=6, range=1..20)`. The user sees the names in the editor. Wires always use ids.
 - Lengths are in millimetres. Profiles lie on the XY plane; Extrude goes up along +Z.
 - Every port carries a list. Feeding a list (from Series) into an input makes one result per item.
 - Booleans (SolidUnion, SolidDifference, SolidIntersection) work on flat and \
@@ -335,7 +337,7 @@ in the same patch use that name as the node id, e.g. {op: add_node, type: Slider
             json!({ "ops": { "type": "array", "minItems": 1, "items": {
                 "type": "object",
                 "properties": {
-                    "op": { "type": "string", "enum": ["add_node", "remove_node", "connect", "disconnect", "set_slider"] },
+                    "op": { "type": "string", "enum": ["add_node", "remove_node", "connect", "disconnect", "set_slider", "set_name"] },
                     "type": { "type": "string", "description": "add_node: a node type from the catalog" },
                     "as": { "type": "string", "description": "add_node: a name for the new node within this patch" },
                     "node": node,
@@ -345,6 +347,7 @@ in the same patch use that name as the node id, e.g. {op: add_node, type: Slider
                     "value": { "type": "number" },
                     "min": { "type": "number" },
                     "max": { "type": "number" },
+                    "name": { "type": "string", "description": "set_name: the node's name" },
                 },
                 "required": ["op"],
             } } }),
@@ -359,6 +362,12 @@ in the same patch use that name as the node id, e.g. {op: add_node, type: Slider
             "Set a Slider's value, and its range if min and max are given.",
             json!({ "node": node, "value": { "type": "number" }, "min": { "type": "number" }, "max": { "type": "number" } }),
             &["node", "value"],
+        ),
+        tool(
+            "set_name",
+            "Name a node after what it is or sets, such as 'plate thickness', for the user to read. An empty name removes it.",
+            json!({ "node": node, "name": { "type": "string" } }),
+            &["node", "name"],
         ),
         tool("check", "Evaluate the graph. Returns its text form, the solids it makes and every problem.", json!({}), &[]),
         tool("inspect", "What one node makes, with sizes and positions: also steps that check does not list, such as a profile, a boolean's cutter or a list of numbers.", json!({ "node": node }), &["node"]),
@@ -390,6 +399,7 @@ pub fn command(name: &str, input: &Value) -> Result<Command, String> {
                 _ => return Err("give both min and max, or neither".into()),
             },
         },
+        "set_name" => Command::SetName { node: node_id(text("node")?)?, name: text("name")?.to_string() },
         _ => return Err(format!("there is no tool '{name}'")),
     })
 }
@@ -452,6 +462,7 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
                 Command::Connect { from: NodeId(2), output: "R".into(), to: NodeId(4), input: "profile".into() },
             ),
             ("disconnect", json!({ "input": "n4.height" }), Command::Disconnect { node: NodeId(4), input: "height".into() }),
+            ("set_name", json!({ "node": "n0", "name": "width" }), Command::SetName { node: NodeId(0), name: "width".into() }),
             ("set_slider", json!({ "node": "n0", "value": 3 }), Command::SetSlider { node: NodeId(0), value: 3.0, range: None }),
             (
                 "set_slider",
@@ -527,7 +538,7 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
         assert_eq!(body["model"], "test-model");
         assert!(body["system"].as_str().unwrap().contains("Extrude(profile: Profile, height: Number = 1) -> S: Solid"));
         let tools: Vec<&str> = body["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(tools, ["write_graph", "patch", "add_node", "remove_node", "connect", "disconnect", "set_slider", "check", "inspect"]);
+        assert_eq!(tools, ["write_graph", "patch", "add_node", "remove_node", "connect", "disconnect", "set_slider", "set_name", "check", "inspect"]);
         let prompt = last_message(&next)["content"].as_str().unwrap();
         assert!(prompt.starts_with("make it 8 thick\n\nCurrent graph:\nn0 = Slider"), "{prompt}");
         assert!(prompt.contains("n4 Extrude: solid, volume 3000"), "{prompt}");

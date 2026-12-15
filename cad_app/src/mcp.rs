@@ -371,7 +371,7 @@ mod tests {
         assert_eq!(s.handle(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })), None);
         let list = s.handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["write_graph", "patch", "add_node", "remove_node", "connect", "disconnect", "set_slider", "check", "inspect", "open", "get_graph", "guide", "export"]);
+        assert_eq!(names, ["write_graph", "patch", "add_node", "remove_node", "connect", "disconnect", "set_slider", "set_name", "check", "inspect", "open", "get_graph", "guide", "export"]);
         assert!(list["result"]["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["type"] == "object"));
         let unknown = s.handle(&json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" })).unwrap();
         assert_eq!(unknown["error"]["code"], -32601);

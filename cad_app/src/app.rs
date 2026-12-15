@@ -17,7 +17,7 @@
 
 use crate::ai::{self, Assistant, Entry, Next};
 use crate::document::{EXAMPLES, EXTENSION, History, Positions, PreviewChoices, Snapshot, graph_text, load_text, read_file, result_solids, save_text, stl, usda, usdc, write_file};
-use crate::editor::{GraphViewer, canvas_positions, snarl_from_graph};
+use crate::editor::{GraphViewer, MIN_ZOOM, Renaming, canvas_positions, snarl_from_graph};
 use crate::viewport::{self, Camera, Scene};
 use egui::{Button, Key, KeyboardShortcut, Modifiers};
 use egui_snarl::Snarl;
@@ -26,7 +26,7 @@ use node_graph::{Graph, NodeId};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Something the user asked for from a menu or a shortcut, carried out
 /// after the frame's UI so it never changes the graph mid-draw.
@@ -44,6 +44,7 @@ enum Action {
     Redo,
     Example(usize),
     FitView,
+    Arrange,
     ToggleAssistant,
 }
 
@@ -70,6 +71,12 @@ pub struct CadApp {
     selected: Vec<NodeId>,
     /// Nodes shown or hidden in the 3D preview by choice.
     preview: PreviewChoices,
+    /// How long the last recompute took, and when the pointer last moved
+    /// with one due.
+    recompute_time: Duration,
+    moved_at: Instant,
+    /// The node being renamed on the canvas, if any.
+    renaming: Renaming,
     /// Bring the whole graph into view on the next frame.
     fit_canvas: bool,
     /// A pointer gesture is changing the graph; it has recorded its undo step.
@@ -115,6 +122,9 @@ impl CadApp {
             autosave: true,
             selected: Vec::new(),
             preview: PreviewChoices::new(),
+            recompute_time: Duration::ZERO,
+            moved_at: Instant::now(),
+            renaming: None,
             fit_canvas: true,
             gesture_open: false,
             error: None,
@@ -155,6 +165,7 @@ impl CadApp {
         self.history.clear();
         self.selected.clear();
         self.preview.clear();
+        self.renaming = None;
         self.fit_canvas = true;
         self.error = None;
         self.refresh_scene();
@@ -177,6 +188,41 @@ impl CadApp {
                 self.refresh_scene();
             }
             Err(e) => self.notice = Some(format!("could not restore: {e}")),
+        }
+    }
+
+    /// Recomputes what the last edits changed; true if anything was. A part
+    /// that takes long would make a slider stutter, so while one is dragged
+    /// that waits until the pointer rests.
+    fn recompute(&mut self, ctx: &egui::Context) -> bool {
+        const SLOW: Duration = Duration::from_millis(40);
+        const REST: Duration = Duration::from_millis(80);
+        if !self.graph.is_stale() {
+            return false;
+        }
+        let (dragging, moved) = ctx.input(|i| (i.pointer.any_down(), i.pointer.delta() != egui::Vec2::ZERO));
+        if moved {
+            self.moved_at = Instant::now();
+        }
+        if dragging && self.recompute_time > SLOW && self.moved_at.elapsed() < REST {
+            ctx.request_repaint_after(REST);
+            return false;
+        }
+        let start = Instant::now();
+        self.graph.evaluate();
+        self.recompute_time = start.elapsed();
+        true
+    }
+
+    /// Lays the whole canvas out afresh, dropping the nodes' saved places.
+    /// Undo brings them back.
+    fn arrange(&mut self) {
+        let before = self.snapshot();
+        self.canvas = snarl_from_graph(&self.graph, &Positions::new());
+        self.fit_canvas = true;
+        if self.snapshot() != before {
+            self.history.record(before);
+            self.modified = true;
         }
     }
 
@@ -260,6 +306,8 @@ impl CadApp {
                     return;
                 }
                 self.history.record(before);
+                // A part an AI has just started is off the screen otherwise.
+                self.fit_canvas |= self.graph.node_ids().is_empty();
                 self.canvas = snarl_from_graph(&graph, &positions);
                 self.graph = graph;
                 self.graph.evaluate();
@@ -313,7 +361,9 @@ impl CadApp {
             if let Some(b) = self.before_ai.take() {
                 self.history.record(b);
             }
-            self.canvas = snarl_from_graph(&self.graph, &canvas_positions(&self.canvas));
+            let placed = canvas_positions(&self.canvas);
+            self.fit_canvas |= placed.is_empty();
+            self.canvas = snarl_from_graph(&self.graph, &placed);
             self.graph.evaluate();
             self.modified = true;
             self.refresh_scene();
@@ -421,6 +471,7 @@ impl CadApp {
                 self.camera.fit(&self.scene);
                 self.fit_canvas = true;
             }
+            Action::Arrange => self.arrange(),
             Action::ToggleAutosave => self.autosave = !self.autosave,
             Action::ToggleAssistant => self.show_assistant = !self.show_assistant,
             // A New, Open or Example the user chose not to discard work for.
@@ -475,6 +526,7 @@ impl CadApp {
             });
             ui.menu_button("View", |ui| {
                 item(ui, "Fit to view", "Ctrl+F", true, Action::FitView);
+                item(ui, "Arrange nodes", "", true, Action::Arrange);
                 let assistant = if self.show_assistant { "✔ AI assistant" } else { "AI assistant" };
                 item(ui, assistant, "", true, Action::ToggleAssistant);
             });
@@ -488,8 +540,7 @@ impl eframe::App for CadApp {
         let ctx = ui.ctx().clone();
         self.poll_ai(&ctx);
         self.watch_file(&ctx);
-        self.graph.evaluate();
-        let mut scene_dirty = self.graph.last_solve_count > 0;
+        let mut scene_dirty = self.recompute(&ctx);
         let mut action = self.shortcuts(&ctx);
 
         egui::Panel::top("menu").show(ui, |ui| action = self.menu_bar(ui).or(action));
@@ -522,8 +573,8 @@ impl eframe::App for CadApp {
             let before = self.snapshot();
             let preview = self.preview.clone();
             let fit = std::mem::take(&mut self.fit_canvas).then(|| ui.available_rect_before_wrap());
-            let mut viewer = GraphViewer { graph: &mut self.graph, message: &mut self.error, preview: &mut self.preview, fit };
-            self.canvas.show(&mut viewer, &SnarlStyle::new(), "graph", ui);
+            let mut viewer = GraphViewer { graph: &mut self.graph, message: &mut self.error, preview: &mut self.preview, renaming: &mut self.renaming, fit };
+            self.canvas.show(&mut viewer, &SnarlStyle { min_scale: Some(MIN_ZOOM), ..SnarlStyle::new() }, "graph", ui);
             scene_dirty |= self.preview != preview;
             // An edit changed the graph: one undo step per pointer gesture.
             if graph_text(&self.graph) != before.text {
@@ -552,8 +603,9 @@ impl eframe::App for CadApp {
         }
 
         // Apply this frame's edits before drawing the preview.
-        self.graph.evaluate();
-        if scene_dirty || self.graph.last_solve_count > 0 {
+        scene_dirty |= self.recompute(&ctx);
+        // While a recompute waits, the scene would come out as it was.
+        if scene_dirty && !self.graph.is_stale() {
             self.refresh_scene();
         }
         egui::CentralPanel::default().show(ui, |ui| viewport::show(ui, &mut self.camera, &self.scene, self.gpu));
@@ -619,6 +671,57 @@ mod tests {
         assert_eq!(app.scene.triangles.len(), 12);
         app.run(Action::Example(0));
         assert_eq!(app.scene.triangles.len(), whole, "a new document starts with the defaults");
+    }
+
+    #[test]
+    fn arranging_replaces_saved_places_and_can_be_undone() {
+        let (mut app, _) = ball("arrange");
+        let column = Positions::from([(NodeId(0), [0.0, 0.0]), (NodeId(1), [0.0, 18000.0])]);
+        app.canvas = snarl_from_graph(&app.graph, &column);
+        app.run(Action::Arrange);
+        let at = canvas_positions(&app.canvas);
+        assert!(at[&NodeId(0)][0] < at[&NodeId(1)][0] && at[&NodeId(1)][1] < 1000.0, "{at:?}");
+        assert!(app.modified && app.fit_canvas);
+        app.run(Action::Undo);
+        assert_eq!(canvas_positions(&app.canvas), column);
+        // Nothing to move, nothing to undo.
+        app.run(Action::Arrange);
+        let steps = app.history.can_undo();
+        app.modified = false;
+        app.run(Action::Arrange);
+        assert!(steps && !app.modified);
+    }
+
+    /// One frame's worth of `recompute`, with the pointer doing `events`.
+    fn frame(app: &mut CadApp, ctx: &egui::Context, events: Vec<egui::Event>) -> bool {
+        let mut done = false;
+        let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| done = app.recompute(&ui.ctx().clone()));
+        out.textures_delta.clear();
+        done
+    }
+
+    #[test]
+    fn a_slow_part_waits_for_the_pointer_to_rest() {
+        let (mut app, _) = ball("slow-drag");
+        let ctx = egui::Context::default();
+        let moved = |x: f32| egui::Event::PointerMoved(egui::pos2(x, 10.0));
+        let button = |pressed| egui::Event::PointerButton { pos: egui::pos2(10.0, 10.0), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        assert!(!frame(&mut app, &ctx, vec![moved(5.0), moved(10.0), button(true)]), "nothing to do yet");
+        // A quick part follows the pointer.
+        set(&mut app, 3.0);
+        assert!(frame(&mut app, &ctx, vec![moved(20.0)]));
+        // A slow one waits, and catches up at rest or on release.
+        app.recompute_time = Duration::from_millis(300);
+        set(&mut app, 4.0);
+        assert!(!frame(&mut app, &ctx, vec![moved(30.0)]));
+        assert!(app.graph.is_stale());
+        app.moved_at = Instant::now() - Duration::from_secs(1);
+        assert!(frame(&mut app, &ctx, vec![]));
+        app.recompute_time = Duration::from_millis(300);
+        set(&mut app, 5.0);
+        assert!(!frame(&mut app, &ctx, vec![moved(40.0)]));
+        assert!(frame(&mut app, &ctx, vec![button(false)]));
+        assert!(!app.graph.is_stale());
     }
 
     #[test]

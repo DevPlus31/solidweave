@@ -7,7 +7,7 @@
 //! so the file stays plain, AI-readable text.
 
 use node_graph::{Graph, NodeId, Solid};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
@@ -263,9 +263,13 @@ pub fn result_solids(graph: &Graph) -> Vec<(NodeId, Rc<dyn Solid>)> {
 /// the default: results are shown, steps are not.
 pub type PreviewChoices = HashMap<NodeId, bool>;
 
-/// Whether a node's solids are drawn in the 3D preview.
-pub fn is_previewed(graph: &Graph, id: NodeId, choices: &PreviewChoices) -> bool {
-    choices.get(&id).copied().unwrap_or_else(|| result_solids(graph).iter().any(|(r, _)| *r == id))
+/// The nodes whose solids are drawn in the 3D preview.
+pub fn previewed(graph: &Graph, choices: &PreviewChoices) -> HashSet<NodeId> {
+    let mut shown: HashSet<NodeId> = result_solids(graph).into_iter().map(|(id, _)| id).collect();
+    for (&id, &show) in choices {
+        if show { shown.insert(id) } else { shown.remove(&id) };
+    }
+    shown
 }
 
 /// The solids as one `.usda` layer, one BrepArray prim each, as `UsdExport` writes.

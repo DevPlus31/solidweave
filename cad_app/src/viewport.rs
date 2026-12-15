@@ -5,7 +5,7 @@
 //! painter's algorithm), which can draw a long thin triangle over a nearer
 //! face.
 
-use crate::document::{PreviewChoices, is_previewed};
+use crate::document::{PreviewChoices, previewed};
 use eframe::egui_wgpu::{self, wgpu};
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, Ui};
 use mini_brep::Vec3;
@@ -25,8 +25,9 @@ impl Scene {
     /// highlighted even when they are only steps, like a boolean's cutter.
     pub fn from_graph(graph: &Graph, selected: &[NodeId], choices: &PreviewChoices) -> Self {
         let mut scene = Scene::default();
+        let shown = previewed(graph, choices);
         for id in graph.node_ids() {
-            if !selected.contains(&id) && is_previewed(graph, id, choices) {
+            if !selected.contains(&id) && shown.contains(&id) {
                 scene.triangles.extend(graph.solids_of(id).iter().flat_map(|s| s.tessellate()));
             }
         }

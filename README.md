@@ -1,77 +1,138 @@
 # Solidweave
 
-Solidweave is an original parametric CAD system in Rust, built to be driven
-by AI, with native support for NVIDIA's OpenUSD B-rep (BrepArray) format. A
-node graph weaves profiles, extrusions, revolutions and booleans into solids;
-every edit goes through one command API that a person, a script or an AI can
-use.
+**An AI-first parametric CAD system.** Describe a part; an AI builds it as a
+graph of named sliders and solids that you can read, adjust and export. Written
+from scratch in Rust, with native support for NVIDIA's OpenUSD B-rep
+(BrepArray) format.
 
-![Solidweave editor: a node graph on the left builds a machined block (a slot cut through it, a rib joined on); the 3D preview is on the right and the graph's text form, which an AI reads, at the bottom](docs/screenshot.png)
+![An electric surfboard in exploded view: deck pad, battery hatch, battery, controller, motor, shaft, impeller, jet nozzle, fins and hull](designs/e_surfboard_exploded.png)
 
-*The machined-block example: sliders drive two rectangles extruded into a
-block and a slot cutter, a boolean difference, and a union with a rib.*
+*An electric surfboard: 33 exact solids from a graph of 599 nodes, 297 of them
+sliders. Claude wrote the graph, working from pictures of real boards, and sent
+it through this project's MCP server. The picture was rendered in Blender; the
+part is in [`designs/`](designs/). It is a shape study: buoyancy, strength and
+sealing are not calculated.*
 
-![Animation: an open box with mounting holes is built up in the editor (walls, then the floor, then the holes) and its sliders change hole size, width and height, the preview following each edit](docs/demo.gif)
+## Why a CAD system for AI
 
-*An open box with four mounting holes, edited from outside the editor: each
-change rewrites the open `.swv` file, as the MCP tools do, and the editor
-reloads it.*
+Most CAD programs were made for a mouse. Here the part itself is text that a
+language model can read and write whole:
+
+```
+n0 = Slider(name="plate width", value=60, range=10..100)
+n1 = Slider(name="plate depth", value=40, range=10..100)
+n2 = Rectangle(x=n0.N, y=n1.N)
+n3 = Slider(name="plate thickness", value=6, range=1..20)
+n4 = Extrude(name="plate", profile=n2.R, height=n3.N)
+```
+
+- **The AI edits the design, not the geometry.** It adds nodes, wires them and
+  sets sliders. The kernel makes the solids, so what comes out is exact B-rep
+  geometry and stays parametric.
+- **One command API for everyone.** The canvas, the built-in assistant and
+  outside AI clients make the same edits and meet the same rules. A refused
+  edit says why and what would work.
+- **The AI can check its own work.** `check` reports what the graph makes, with
+  volumes, sizes and separate pieces, and lists every problem. `inspect` shows
+  what any single step makes.
+- **You stay in control.** Every number is a named slider you can drag
+  afterwards. The editor shows the part while it is being built, and if you
+  change it meanwhile, the AI's next edit is refused and it is told what you
+  changed.
+
+## Design with an AI
+
+Install [Rust](https://rustup.rs) and clone this repository. Then use either
+way below, or both on the same file.
+
+### From Claude Code, or any MCP client
+
+This needs no API key of its own. From the repository:
+
+```
+cargo install --path cad_app --bin solidweave-mcp --locked
+```
+
+Claude Code finds the server through `.mcp.json` when it runs in this
+repository. Elsewhere, register it:
+
+```
+claude mcp add solidweave -- solidweave-mcp
+```
+
+Then ask for a part and say where to save it:
+
+> Design an L-bracket, 60 × 40 × 5 mm, with two 6 mm holes in each leg. Save it
+> as `bracket.swv` and export it to `bracket.usda`.
+
+To watch, open the same `.swv` file in the editor (`cargo run -p cad_app`). It
+reloads on every change. Install the server again after its code changes.
+
+| Tools | What they do |
+|---|---|
+| `open`, `export` | Open or start a `.swv` file; write `.usda`, `.usdc` or `.stl` |
+| `guide`, `get_graph` | How graphs work and every node type; the graph as text |
+| `write_graph`, `patch` | Write a whole part; make several edits, or none if one fails |
+| `add_node`, `remove_node`, `connect`, `disconnect`, `set_slider`, `set_name` | Single edits |
+| `check`, `inspect` | What the graph makes and what is wrong; what one node makes |
+
+### In the editor
+
+Set `ANTHROPIC_API_KEY` to your Anthropic API key, run `cargo run -p cad_app`,
+open View → AI assistant, and describe a part or a change. When the AI stops,
+the graph is evaluated and every solid is checked against NVIDIA's BrepArray
+rules. Problems go back to the AI to fix, up to three times. Its whole turn is
+one undo step.
+
+![Solidweave editor: a node graph on the left builds a machined block; the 3D preview is on the right and the graph's text form, which an AI reads, at the bottom](docs/screenshot.png)
+
+*The editor with the machined-block example. The text at the bottom is what the
+AI reads, and also the file format.*
+
+![Animation: an open box with mounting holes is built up in the editor and its sliders change hole size, width and height, the preview following each edit](docs/demo.gif)
+
+*A box with four mounting holes, edited from outside the editor. Each change
+rewrites the open `.swv` file, as the MCP tools do, and the editor reloads it.*
+
+### How good is the AI at it?
+
+Not measured yet. The assistant is an early feature, tested with recorded
+replies rather than many real prompts. The measuring tool is ready: `measure_ai`
+gives it 29 fixed prompts, from a plain plate to a pipe tee with a slanted
+branch, and compares each part with a reference by volume, size, pieces,
+hollows and where its features are.
+
+```
+cargo run -p cad_app --bin measure_ai                  # list the prompts; free
+cargo run -p cad_app --bin measure_ai -- plate washer  # run two of them
+cargo run -p cad_app --bin measure_ai -- all           # run them all
+```
+
+Running prompts needs `ANTHROPIC_API_KEY` and is billed to its account; the
+summary gives the tokens used and their cost. Every message is kept in `out/`.
+
+## Without an AI
+
+Everything works by hand too. `cargo run -p cad_app` opens the editor on an
+example, and File → Examples has three more. Right-click to add or name a node,
+drag between pins to wire, drag a slider and the part updates. The editor saves
+each change to an open file as you make it (File → Autosave turns this off).
+
+## What is inside
 
 | Crate | What it is |
 |---|---|
-| `mini_brep` | B-rep kernel: planes, cylinders, cones, spheres, tori; extrude, revolve (whole or part turns), and booleans at any angle, such as slanted holes and crossing pipes; exact volume and area; validation. |
-| `node_graph` | Grasshopper-style dataflow graph. Every edit goes through one command API, which is also the AI's interface; `Graph::check` reports what the graph makes and what is wrong. |
+| `node_graph` | Dataflow graph in the style of Grasshopper, its text form, and the command API the AI uses. |
+| `mini_brep` | B-rep kernel: planes, cylinders, cones, spheres, tori; extrude, revolve, and booleans at any angle, such as slanted holes and crossing pipes; volume and area; validation. |
 | `usd_brep` | Reads, writes and validates BrepArray files, text (`.usda`) and binary (`.usdc`). |
-| `cad_app` | Desktop editor (egui): node canvas, live 3D preview, AI assistant, save/open, undo/redo, export to `.usda`, `.usdc` and `.stl`, examples. |
+| `cad_app` | The editor, the AI assistant, the MCP server and `measure_ai`. |
 
-Only `cad_app` has external dependencies (eframe/egui, egui-snarl, rfd, and
-ureq and serde_json for the AI assistant); the other three use the standard
-library alone.
+Only `cad_app` has external dependencies (eframe/egui, egui-snarl, rfd, ureq
+and serde_json); the other three use the standard library alone.
 
-Saved graphs (`.swv`) are plain text in the same form the AI reads, for
-example:
-
-```
-n0 = Slider(value=60, range=10..100)
-n2 = Rectangle(x=n0.N, y=n1.N)          # @ 230,0
-n4 = Extrude(profile=n2.R, height=n3.N)
-n13 = SolidDifference(A=n4.S, B=n12.S)
-```
-
-## Getting started
-
-Install Rust (https://rustup.rs), then:
-
-```
-cargo run -p cad_app        # the editor; opens on the machined-block example
-cargo test --workspace      # every test
-```
-
-File → Examples has three more parts. Drag a slider and the part updates.
-
-To use the AI assistant, set `ANTHROPIC_API_KEY` to your Anthropic API key
-before starting the editor, then describe a part or a change in the panel on
-the right. The AI edits the graph with the same commands as the canvas; it
-never edits geometry. After it finishes, the graph is evaluated and every
-solid checked against NVIDIA's BrepArray rules, and any problems go back to
-it to fix. Its whole turn is one undo step. This is an early feature: it has
-been tested with recorded replies, not yet measured on many real prompts.
-
-### From Claude Code (or any MCP client)
-
-`solidweave-mcp` is an MCP server with the same tools, plus `open`,
-`export` and `guide`. In this repository Claude Code finds it through
-`.mcp.json`; elsewhere, register it with
-`claude mcp add solidweave -- cargo run -q -p cad_app --bin solidweave-mcp`
-(run from the repository). Ask for a part saved to a `.swv` file, and open
-that file in the editor: it reloads on every change, so you can watch the
-part being built and adjust the sliders yourself. The editor saves each
-change to an open file as you make it (File → Autosave turns this off). If you
-change the part while the AI is working, its next edit is refused and it is
-told what you changed, so it does not overwrite you.
-
-See `00_PROJECT_OVERVIEW.md` for the architecture, verified results and
-roadmap.
+`cargo test --workspace` runs every test. See
+[`00_PROJECT_OVERVIEW.md`](00_PROJECT_OVERVIEW.md) for the architecture,
+verified results and roadmap.
 
 ## Relationship to NVIDIA
 

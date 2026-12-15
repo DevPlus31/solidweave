@@ -26,7 +26,7 @@ node_graph ~2,200, usd_brep ~5,800, cad_app ~3,300.
 ### cad_app (egui 0.36 / eframe, egui-snarl 0.12, rfd 0.17, ureq 3, serde_json 1)
 The desktop editor: `cargo run -p cad_app`.
 - Menu bar: File (New, Open, Save, Save As, Export `.usda` / `.stl`,
-  Examples), Edit (Undo, Redo), View (Fit). Shortcuts Ctrl+N/O/S,
+  Examples), Edit (Undo, Redo), View (Fit, Arrange nodes). Shortcuts Ctrl+N/O/S,
   Ctrl+Shift+S, Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z, Ctrl+F. The title shows the
   file and a `*` when modified; New/Open/Examples ask before discarding.
 - Files (`.swv`) are the graph's text form with each node's canvas position
@@ -36,8 +36,17 @@ The desktop editor: `cargo run -p cad_app`.
 - Node canvas (egui-snarl) on the left. The `Graph` is the single source of
   truth: every canvas gesture calls the command API, and an edit the graph
   rejects (type mismatch, cycle) never appears; its reason shows in the
-  status bar. Sliders edit through `set_number`; right-click adds or removes
-  nodes from the registry (`node_graph::create`).
+  status bar. Sliders edit through `set_number`; right-click adds, names or
+  removes nodes from the registry (`node_graph::create`). A named node's title
+  shows the name, then its type. Nodes without a saved position (`arrange` in
+  `editor.rs`) go just left of what they feed, and tall columns wrap, so a
+  graph of hundreds of nodes fits the view; View → Arrange nodes does this
+  afresh for the whole graph, and Undo reverts it.
+- Speed: an edit recomputes only the nodes that depend on it. When the last
+  recompute took over 40 ms, a drag waits for the pointer to rest for 80 ms
+  (`recompute` in `app.rs`), so the slider itself never stutters; the window
+  does still stop while a recompute runs. The dev profile is optimised, as an
+  unoptimised egui is too slow for hundreds of nodes.
 - 3D preview in the middle: the graph's results only (solids no other
   geometry node consumes, so a boolean's cutter is not drawn over its
   result), plus the selected nodes' solids in blue. Orbit camera,
@@ -63,7 +72,21 @@ The desktop editor: `cargo run -p cad_app`.
   times. At most 25 requests per prompt. The whole turn is one undo step.
   Requests run on a background thread; nodes it adds are laid out below the
   existing ones. The conversation logic is tested with recorded replies;
-  `cargo test -p cad_app -- --ignored` runs one live session.
+  `cargo test -p cad_app -- --ignored` runs one live session. A reply that
+  was cut off or declined ends the turn with an error and runs none of its
+  tool calls.
+- Measuring the assistant (`prompts.rs`, `measure.rs`, `bin/measure_ai.rs`):
+  29 prompts, 24 for new parts and 5 that change one, each with a reference
+  graph. The references' volumes agree with ones worked out by hand to 1e-8
+  (the two pipe tees, by counting points, to 2e-3). A part is compared by
+  volume (0.1%), outside size (0.02 mm), pieces, hollows, and its centre of
+  mass and spread of material, which show a feature in the wrong place; it may
+  be moved, turned a quarter turn or mirrored. Tests change every number in
+  every reference by about 5%: all that matter are noticed but one, a cross
+  hole tilted by 4.5 degrees. Scores are given for "valid" (`Graph::check` is
+  clean) and "right" (also matches), at the first finish and after the fix
+  rounds. Runs that got no answer (network, key, busy service) are not
+  counted. Not run against the API yet.
 - MCP server `solidweave-mcp` (`mcp.rs`, JSON-RPC over stdio, registered in
   `.mcp.json`): the same tools for an outside AI client such as Claude Code,
   plus `open`, `get_graph`, `guide` and `export`. Every edit is saved to the
@@ -174,6 +197,14 @@ A small B-rep kernel (`lib.rs`, `boolean.rs`, `curved.rs`, `trim.rs`, `traced.rs
   results with no thickness somewhere (solids that only touch along a line or
   at a point of a face). Two solids that touch only corner to corner give two
   shells.
+- Speed: each face has a bounding box (`Extent`), so faces that cannot meet
+  are not intersected and faces clear of the other solid are not classified;
+  the rest, and mass properties, are spread over the cores (`parallel.rs`,
+  scoped threads, results in input order).
+- Integrals along traced edges (`trim::integral`) halve each stretch until it
+  settles to rounding, or until the error is tiny and stops falling. The second
+  rule matters where surfaces part at a very small angle: points there are
+  uncertain by more than a rounding, and halving would never settle.
 - Trimmed faces: the side of the nearest edge decides what is inside
   (`trim::place_among`). Seams are placed where no face winds round by more
   than a turn where that is possible, as BrepArray has no range for one.
@@ -203,7 +234,7 @@ export).
   BrepArray prim per solid, and validates it after reading it back. It returns
   text; the caller writes the file.
 - Edits go only through `add_node`, `connect`, `disconnect`, `set_number`,
-  `remove_node` and `set_kernel`. These are also the AI's tool calls.
+  `set_state`, `set_label`, `remove_node` and `set_kernel`. These are also the AI's tool calls.
 - `connect` rejects type mismatches and cycles. Errors stay local to the node
   that failed, and downstream nodes get empty data.
 - Evaluation is incremental: only dirty nodes and their dependents recompute.
@@ -213,6 +244,11 @@ export).
   `#` comments ignored. Wires go through `connect`, so mismatches and cycles
   are refused; errors name the line. Constants other than an input's
   default are refused: numbers come from Sliders, so they stay editable.
+- Any node can have a name (`set_label`, the AI's `set_name` tool), written
+  `n3 = Slider(name="plate thickness", value=6, range=1..20)` and shown in the
+  check report. Wires use ids, so names need not be unique and renaming
+  recomputes nothing. At most 60 characters, without `"` or `#`. Versions
+  before 2026-12-15 cannot read a file with names.
 - Missing: data trees (nested lists), several wires into one input.
 
 ### usd_brep
@@ -300,6 +336,20 @@ compares validators (bash; needs `pip install usd-core
 "usd-validation-nvidia>=1.22.0,<2"`). `smlib_import.py`, `smlib_boolean.py`
 and `brep_geometry_validator.exe` need a built SMLib; see `CLAUDE.md`.
 
+### The e-surfboard (`designs/`)
+
+`e_surfboard.swv` is the largest part so far: 599 nodes (297 sliders), 33
+solids in 26 named parts. Its check is clean, also with each of the 16 main
+sliders at either end of its range, and no two parts overlap in any of those
+cases. NVIDIA's Python validator and level 2 geometry checks find nothing
+wrong and SMLib loads all 33 solids as manifold. It is a shape study: buoyancy,
+strength, sealing and the jet's performance are not calculated.
+
+Times on the development machine, `cargo run` build: 1.2 s to build the whole
+board, 0.9 to 1.1 s after a change to the hull's outline (nearly everything
+depends on it), under 1 ms for the battery; 18 ms of interface code per frame
+(median).
+
 ## Key facts about the BrepArray format
 
 - **Radial edge model.** Region 0 of each Brep is the infinite void, and a
@@ -367,11 +417,12 @@ and `brep_geometry_validator.exe` need a built SMLib; see `CLAUDE.md`.
 4. Done: `Graph::from_text`, so the AI can write whole definitions; it also
    powers save/load and undo.
 5. Started: LLM tool calling over the graph command API, with a validation
-   feedback loop (`node_graph::command`, `cad_app/src/ai.rs`). Still to do:
-   measure how often real prompts give a valid part, first time and after
-   the fix rounds, on a fixed set of prompts.
+   feedback loop (`node_graph::command`, `cad_app/src/ai.rs`), and a fixed set
+   of prompts with a scorer (`measure_ai`). Still to do: run it with a key,
+   record the rates here, and fix what the failures show.
 6. Started: `cad_app` with a node canvas, 3D preview, menus, save/load,
    undo/redo, export, examples, autosave, preview toggles and a wgpu
-   depth-buffered viewport. Still to do: try these by hand.
+   depth-buffered viewport. Still to do: try these by hand; recompute off the
+   interface thread, so that large parts do not stop the window.
 7. Done: the 17 validator rules between arrays and geometry.
 8. Done: binary `.usdc` files, read and written without other libraries.

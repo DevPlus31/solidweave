@@ -15,6 +15,17 @@ verified results, BrepArray format facts and the roadmap.
 - The AI assistant reads `ANTHROPIC_API_KEY` from the environment. Never
   write a key into the repo. `cargo test -p cad_app -- --ignored` runs one
   live session against the API (without a key it checks the error path).
+- `cargo run -p cad_app --bin measure_ai` lists the fixed prompts the
+  assistant is measured on; with prompt names or `all` it runs them, billed
+  to the key's account, so ask the user first. A new prompt goes in
+  `cad_app/src/prompts.rs` with a reference graph and, in its tests, a volume
+  worked out by hand.
+- The MCP server runs as an installed program, so that it starts at once
+  instead of compiling. After changing `cad_app/src/mcp.rs` or anything it
+  uses (`ai.rs` tools, node_graph, the kernel), reinstall it with
+  `cargo install --path cad_app --bin solidweave-mcp --locked`. Windows cannot
+  replace it while a Claude Code session is using it: ask the user to close
+  those sessions or disable the server in `/mcp` first.
 - MCP: `.mcp.json` registers the `solidweave-mcp` server (`cad_app/src/mcp.rs`,
   binary in `cad_app/src/bin/`) with Claude Code. Its tools edit a graph
   through node_graph's commands and save every edit to the `.swv` file

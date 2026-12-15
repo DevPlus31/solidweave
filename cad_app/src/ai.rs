@@ -16,6 +16,7 @@ use crate::document::graph_text;
 use node_graph::{Command, Graph, NodeId, catalog};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::time::Duration;
 
 /// Read from the environment, never stored.
 pub const KEY_VAR: &str = "ANTHROPIC_API_KEY";
@@ -26,6 +27,11 @@ pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 const MAX_REQUESTS: usize = 25;
 /// Times a failed check is sent back before giving up.
 const MAX_FIX_ROUNDS: usize = 3;
+/// Room for one reply. The model's thinking counts towards it, so a limit
+/// that only fits the graph would cut replies off.
+const MAX_TOKENS: usize = 16_000;
+/// How long one request may take before it counts as failed.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// One line of the assistant panel.
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +72,16 @@ impl Assistant {
         Self { model: model.into(), messages: Vec::new(), log: Vec::new(), requests: 0, fix_rounds: 0 }
     }
 
+    /// Requests made for the current prompt.
+    pub fn requests(&self) -> usize {
+        self.requests
+    }
+
+    /// Times the current prompt's graph went back to the model to be fixed.
+    pub fn fix_rounds(&self) -> usize {
+        self.fix_rounds
+    }
+
     /// Begins work on a prompt. Earlier prompts stay in the conversation, so
     /// "make it taller" refers to the last part.
     pub fn start(&mut self, prompt: &str, graph: &mut Graph) -> Next {
@@ -87,6 +103,13 @@ impl Assistant {
         let Some(content) = reply.get("content").and_then(Value::as_array) else {
             return self.fail(format!("unexpected reply: {reply}"));
         };
+        // Neither of these is a finished answer, and a tool call in a reply
+        // that was cut off may be missing its end, so run nothing from it.
+        match reply.get("stop_reason").and_then(Value::as_str) {
+            Some("max_tokens") => return self.fail("the reply was cut off because it was too long; try asking for less at once".into()),
+            Some("refusal") => return self.fail("the model declined this request".into()),
+            _ => {}
+        }
         self.messages.push(json!({ "role": "assistant", "content": content }));
         let mut results = Vec::new();
         for block in content {
@@ -151,7 +174,10 @@ impl Assistant {
         self.requests += 1;
         Next::Send(json!({
             "model": self.model,
-            "max_tokens": 4096,
+            "max_tokens": MAX_TOKENS,
+            // Each request repeats the conversation so far; cached, the
+            // repeated part costs a fraction of the price.
+            "cache_control": { "type": "ephemeral" },
             "system": system_prompt(),
             "tools": tools(),
             "messages": self.messages,
@@ -381,7 +407,7 @@ fn pin(s: &str) -> Result<(NodeId, String), String> {
 
 /// Posts a request body to the Messages API. Blocking; run it off the UI thread.
 pub fn send(key: &str, body: &Value) -> Result<Value, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(REQUEST_TIMEOUT)).build().into();
     let mut response = agent
         .post("https://api.anthropic.com/v1/messages")
         .header("x-api-key", key)
@@ -537,6 +563,21 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
         assert_eq!(result["is_error"], true);
         assert!(result["content"].as_str().unwrap().contains("outside n3's range 1..20"));
         assert!(matches!(ai.log.last(), Some(Entry::Refused(_))));
+    }
+
+    #[test]
+    fn a_reply_cut_off_or_declined_runs_nothing_and_is_not_an_answer() {
+        for (stop, expected) in [("max_tokens", "cut off"), ("refusal", "declined")] {
+            let mut g = Graph::from_text(PLATE).unwrap();
+            let before = g.to_text();
+            let mut ai = Assistant::new("m");
+            ai.start("a block", &mut g);
+            let mut cut = reply(vec![tool_use("t1", "remove_node", json!({ "node": "n4" }))]);
+            cut["stop_reason"] = json!(stop);
+            assert_eq!(ai.receive(&mut g, &cut), Next::Done);
+            assert!(matches!(ai.log.last(), Some(Entry::Error(e)) if e.contains(expected)), "{:?}", ai.log.last());
+            assert_eq!(g.to_text(), before);
+        }
     }
 
     #[test]

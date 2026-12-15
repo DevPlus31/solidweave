@@ -141,6 +141,16 @@ impl Graph {
         if report.results.is_empty() {
             report.problems.push("the graph makes no solid".into());
         }
+        let mut results: Vec<NodeId> = self.result_solids().into_iter().map(|(id, _)| id).collect();
+        results.dedup();
+        let (named, unnamed): (Vec<NodeId>, Vec<NodeId>) = results.into_iter().partition(|id| self.label(*id).is_some());
+        if !named.is_empty() && !unnamed.is_empty() {
+            let unnamed: Vec<String> = unnamed.into_iter().map(|id| self.title(id)).collect();
+            report.notes.push(format!(
+                "without a name, though other results have one: {}. If that is a step left over from a lost wire or node, put it back; if it is a part, name it",
+                unnamed.join(", ")
+            ));
+        }
         report
     }
 
@@ -188,6 +198,8 @@ pub struct Report {
     pub results: Vec<String>,
     /// Node errors, unconnected inputs, failed BrepArray checks.
     pub problems: Vec<String>,
+    /// What may be meant but seldom is. They do not make a graph fail.
+    pub notes: Vec<String>,
 }
 
 impl Report {
@@ -211,6 +223,12 @@ impl fmt::Display for Report {
         }
         for p in &self.problems {
             writeln!(f, "  {p}")?;
+        }
+        if !self.notes.is_empty() {
+            writeln!(f, "Notes:")?;
+        }
+        for n in &self.notes {
+            writeln!(f, "  {n}")?;
         }
         Ok(())
     }
@@ -265,7 +283,7 @@ fn describe(value: &Value) -> String {
     }
 }
 
-fn describe_solid(solid: &dyn Solid) -> String {
+pub(crate) fn describe_solid(solid: &dyn Solid) -> String {
     let (v, e, f) = solid.counts();
     let mut s = format!("solid, volume {}, area {}", num(solid.volume()), num(solid.surface_area()));
     if let Some((lo, hi)) = solid.bounding_box() {
@@ -365,6 +383,18 @@ mod tests {
         assert!(name(&mut g, h, &"x".repeat(61)).unwrap_err().contains("at most 60"));
         assert_eq!(g.label(h), Some("thickness"));
         assert!(name(&mut g, NodeId(99), "x").unwrap_err().contains("there is no node n99"));
+    }
+
+    #[test]
+    fn an_unnamed_result_among_named_ones_is_noted() {
+        let text = "n0 = Sphere(name=\"ball\")\nn1 = Sphere(x=9)";
+        let report = Graph::from_text(text).unwrap().check();
+        assert!(report.is_ok() && report.notes.len() == 1 && report.notes[0].contains("have one: n1 Sphere."), "{report}");
+        // All named, or none: nothing to say.
+        for text in [text.replace("x=9", "name=\"other\", x=9"), text.replace("name=\"ball\"", "")] {
+            let report = Graph::from_text(&text).unwrap().check();
+            assert!(report.notes.is_empty() && !report.to_string().contains("Notes"), "{report}");
+        }
     }
 
     #[test]

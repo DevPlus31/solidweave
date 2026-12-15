@@ -30,10 +30,11 @@ verified results, BrepArray format facts and the roadmap.
   binary in `cad_app/src/bin/`) with Claude Code. Its tools edit a graph
   through node_graph's commands and save every edit to the `.swv` file
   opened with `open`; the editor showing that file reloads it. To design a
-  part from here: call `open` on a `.swv` path, build with `write_graph` or
-  the edit tools, `check` until it reports no problems, look at it with
-  `render` (also with a `section`), `check_fit` if it has several parts or
-  wide slider ranges, `export` if asked.
+  part from here: call `guide`, then `open` on a `.swv` path, build with
+  `write_graph` or the edit tools, read what each edit did to the results
+  (`restore` goes back to an earlier revision), `check` until it reports no
+  problems, look at it with `render` (also with a `section`), `check_fit` if
+  it has several parts or wide slider ranges, `export` if asked.
   The user can open the same file in the editor to watch.
 - The app opens on the user's real desktop. Do not drive it with synthetic
   mouse or keyboard input: the user may be using it at the same time.

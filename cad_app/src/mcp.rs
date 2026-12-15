@@ -4,8 +4,13 @@
 //! stdin/stdout. The server offers the same tools as the in-app assistant
 //! (`ai::tools`, carried out by `ai::run_tool`), so the client edits the
 //! graph through node_graph's commands and never touches geometry. On top of
-//! those: `open` a `.swv` file, `get_graph`, `guide` (how graphs work and
-//! the node catalog) and `export` to `.usda` or `.stl`.
+//! those: `open` a `.swv` file, `restore` an earlier revision, `guide` (how
+//! graphs work and the node catalog) and `export` to `.usda` or `.stl`.
+//!
+//! Clients cut a server's instructions short: Claude Code kept about 4,050
+//! characters of them. So they hold only the rules, and name `guide` for the rest.
+//! Replies are kept short too: an edit says how the results changed, `check`
+//! gives results and problems, and only `open` and `get_graph` give the graph.
 //!
 //! With a file open, every edit is saved to it at once, and the editor
 //! showing that file reloads it, so a person can watch and adjust the part
@@ -80,7 +85,7 @@ impl Default for Server {
     fn default() -> Self {
         let graph = Graph::new();
         let mut revisions = Revisions::default();
-        let shown = revisions.record(&graph);
+        let shown = revisions.record(&graph, &Positions::new());
         Self { graph, positions: Positions::new(), file: None, revisions, shown, applied: VecDeque::new() }
     }
 }
@@ -95,7 +100,7 @@ impl Server {
                 "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION),
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "solidweave", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": instructions(),
+                "instructions": INSTRUCTIONS,
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tools() })),
@@ -123,7 +128,7 @@ impl Server {
         let path = || string(args, "path")?.map(PathBuf::from).ok_or_else(|| format!("{name} needs a string 'path'"));
         match name {
             "open" => path().and_then(|p| self.open(p)).map(Reply::from),
-            "guide" => Ok(instructions().into()),
+            "guide" => Ok(guide().into()),
             "export" => path().and_then(|p| self.export(p)).map(Reply::from),
             _ if READS.contains(&name) => self.read(name, args),
             _ => self.edit(name, args).map(Reply::from),
@@ -134,7 +139,7 @@ impl Server {
     /// or at an earlier revision.
     fn read(&mut self, name: &str, args: &Value) -> Result<Reply, String> {
         self.reload_if_changed()?;
-        let head = self.revisions.record(&self.graph);
+        let head = self.record();
         let mut old = None;
         let mut label = format!("revision: {head}");
         if let Some(r) = string(args, "revision")?.filter(|r| *r != head) {
@@ -142,19 +147,40 @@ impl Server {
             old = Some(Graph::from_text(text)?);
             label = format!("revision: {r} (an earlier one; the current one is {head})");
         }
-        if !matches!(name, "get_graph" | "check") {
-            // These do not give the whole graph, so they do not count as
-            // having shown the client the current revision.
-            return match ai::run_tool(old.as_mut().unwrap_or(&mut self.graph), name, args) {
-                ToolReply { entry: Entry::Refused(_), text, .. } => Err(text),
-                ToolReply { text, png, .. } => Ok(Reply { text: format!("{label}\n{text}"), png }),
-            };
+        if old.is_none() && name == "get_graph" {
+            return Ok(self.describe().into());
         }
-        Ok(match &mut old {
-            Some(g) => format!("{label}\n{}", ai::state(g)),
-            None => self.describe(),
+        if old.is_none() && name == "check" {
+            let news = self.news(&head);
+            return Ok(format!("{label}\n{news}{}", self.graph.check()).into());
         }
-        .into())
+        // The others do not say what the graph is, so they do not count as
+        // having shown the client the current revision.
+        match ai::run_tool(old.as_mut().unwrap_or(&mut self.graph), name, args) {
+            ToolReply { entry: Entry::Refused(_), text, .. } => Err(text),
+            ToolReply { text, png, .. } => Ok(Reply { text: format!("{label}\n{text}"), png }),
+        }
+    }
+
+    /// The graph's revision, remembered.
+    fn record(&mut self) -> String {
+        self.revisions.record(&self.graph, &self.positions)
+    }
+
+    /// What someone else changed since the client was last shown the graph.
+    /// Being told counts as being shown; if the changes are not known, the
+    /// client has to read the graph before it can edit it.
+    fn news(&mut self, head: &str) -> String {
+        if self.shown == head {
+            return String::new();
+        }
+        match self.revisions.diff(&self.shown, head) {
+            Some(changes) => {
+                self.shown = head.to_string();
+                format!("The user changed the graph since you last saw it:\n{changes}\n")
+            }
+            None => "The graph is not the one you last saw; read it with get_graph.\n".into(),
+        }
     }
 
     /// Makes one edit, unless the graph is no longer what the client based
@@ -172,16 +198,22 @@ impl Server {
             };
         }
         self.reload_if_changed()?;
-        let head = self.revisions.record(&self.graph);
+        let head = self.record();
         let base = string(args, "base_revision")?.unwrap_or(&self.shown).to_string();
         if base != head {
             return Err(self.conflict(&base, &head));
         }
         let positions = self.positions.clone();
-        let ToolReply { entry, text, .. } = ai::run_tool(&mut self.graph, name, args);
-        if matches!(entry, Entry::Refused(_)) {
-            return Err(text);
-        }
+        let before = self.graph.results_now();
+        let text = if name == "restore" {
+            self.restore(args, &head)?
+        } else {
+            let ToolReply { entry, text, .. } = ai::run_tool(&mut self.graph, name, args);
+            if matches!(entry, Entry::Refused(_)) {
+                return Err(text);
+            }
+            text
+        };
         if name == "write_graph" {
             self.positions.clear(); // new nodes; the editor lays them out
         }
@@ -194,8 +226,9 @@ impl Server {
                 return Err(format!("the edit was not made: {e}"));
             }
         };
-        self.shown = self.revisions.record(&self.graph);
-        let reply = format!("{text}\nrevision: {} ({saved})", self.shown);
+        self.shown = self.record();
+        let undo = if self.shown == head { String::new() } else { format!("To undo this, restore {head}.\n") };
+        let reply = format!("{}\n{}{undo}revision: {} ({saved})", text.trim_end(), ai::changes(&mut self.graph, &before), self.shown);
         if let Some(key) = key {
             self.applied.push_back(AppliedEdit { key: key.into(), request, reply: reply.clone() });
             if self.applied.len() > REMEMBERED_EDITS {
@@ -203,6 +236,29 @@ impl Server {
             }
         }
         Ok(reply)
+    }
+
+    /// Puts back an earlier graph. Nodes that are still there stay where they
+    /// are on the canvas; the others return to where they were.
+    fn restore(&mut self, args: &Value, head: &str) -> Result<String, String> {
+        let id = string(args, "revision")?.ok_or("restore needs a string 'revision'")?;
+        if id == head {
+            return Err(format!("the graph is at revision {id} already"));
+        }
+        let (Some(text), Some(layout)) = (self.revisions.text(id), self.revisions.layout(id)) else {
+            return Err(format!("revision {id} is not remembered: only the last {} of this session are", Revisions::LIMIT));
+        };
+        let graph = Graph::from_text(text)?;
+        let mut positions = layout.clone();
+        for (&node, &at) in &self.positions {
+            let name = |g: &Graph| g.node_type(node).map(|t| t.name());
+            if name(&graph).is_some() && name(&graph) == name(&self.graph) {
+                positions.insert(node, at);
+            }
+        }
+        let changes = self.revisions.diff(head, id).unwrap_or_default();
+        (self.graph, self.positions) = (graph, positions);
+        Ok(format!("restored {id}:\n{changes}"))
     }
 
     /// Says what changed since `base`. The client has then been shown `head`.
@@ -247,7 +303,7 @@ made.\nrevision: {head}\n{what}\nKeep those changes: adapt the edit to them if n
             _ => return Err("export to a .usda, .usdc or .stl path".into()),
         };
         write_file(&path, contents).map_err(|e| format!("could not write {}: {e}", path.display()))?;
-        let revision = self.revisions.record(&self.graph);
+        let revision = self.record();
         Ok(format!("exported {} solids to {}\nrevision: {revision}", solids.len(), path.display()))
     }
 
@@ -272,9 +328,10 @@ made.\nrevision: {head}\n{what}\nKeep those changes: adapt the edit to them if n
         let Some(text) = read_file(&file.path)?.filter(|t| *t != file.contents) else { return Ok(()) };
         let (graph, positions) = load_text(&text).map_err(|e| format!("could not read the changes to {}: {e}", file.path.display()))?;
         file.contents = text;
+        let was = self.revisions.record(&self.graph, &self.positions);
         self.positions = positions;
         // If only the layout moved, keep the graph and what it has evaluated.
-        if self.revisions.record(&graph) != self.revisions.record(&self.graph) {
+        if self.revisions.record(&graph, &self.positions) != was {
             self.graph = graph;
         }
         Ok(())
@@ -282,7 +339,7 @@ made.\nrevision: {head}\n{what}\nKeep those changes: adapt the edit to them if n
 
     fn describe(&mut self) -> String {
         let file = self.file.as_ref().map_or("no file open".to_string(), |f| format!("file: {}", f.path.display()));
-        self.shown = self.revisions.record(&self.graph);
+        self.shown = self.record();
         format!("{file}\nrevision: {}\n{}", self.shown, ai::state(&mut self.graph))
     }
 }
@@ -296,22 +353,37 @@ fn string<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
     }
 }
 
-fn instructions() -> String {
-    format!(
-        "Solidweave tools. Call `open` with a .swv path first: every edit is saved there, and the Solidweave \
-editor (`cargo run -p cad_app`, File → Open) shows that file and reloads it on every change, so the user \
-can watch. `export` writes the result as OpenUSD BrepArray (.usda, or binary .usdc) or STL.\n\n\
-The user may edit the part while you work. Replies give the graph's `revision`; pass the one an edit is based \
-on as `base_revision` (by default, the last one you were shown). If the user saved a change since, the edit is \
-refused with CONFLICT_STALE_REVISION and what changed: keep their change and send your edit again, adapted.\n\n{}",
-        ai::system_prompt()
-    )
+/// What the client reads when it connects. See the module docs for why it is
+/// short; a test keeps it so.
+const INSTRUCTIONS: &str = "\
+Solidweave is a parametric CAD system. You design mechanical parts by editing a graph of nodes, never geometry directly.
+
+1. Call `guide` before you build or edit anything. It gives the text form, the modelling rules and every node type with \
+its ports, none of which are in these instructions.
+2. Call `open` with a .swv path. Every edit is saved there, and the Solidweave editor (`cargo run -p cad_app`, \
+File → Open) reloads that file on every change, so the user can watch.
+3. Build with `write_graph` (a new part) or `patch` (several edits at once, all or none).
+4. Read how each edit changed the results. A result that is GONE, or a NEW one you did not mean to make, is usually a \
+wire or node lost by mistake. `restore` takes the graph back to an earlier revision.
+5. `check` until it reports no problems, then look at the part with `render`, from more than one side and with a \
+`section` if it has an inside: check cannot tell a wrong shape from a right one. Call `check_fit` if there are several \
+parts or wide Slider ranges.
+6. `export` writes OpenUSD BrepArray (.usda, or binary .usdc) or STL.
+
+The user may edit the part while you work. Replies give the graph's `revision`; an edit is based on the last one you \
+were shown, or on the `base_revision` you pass. If the user saved a change since, the edit is refused with \
+CONFLICT_STALE_REVISION and what changed: keep their change and send your edit again, adapted.";
+
+fn guide() -> String {
+    format!("{INSTRUCTIONS}\n\n{}", ai::system_prompt())
 }
 
 /// The assistant's tools in MCP's spelling, plus the file tools.
 fn tools() -> Vec<Value> {
     let path = |what: &str| json!({ "type": "object", "properties": { "path": { "type": "string", "description": what } }, "required": ["path"] });
     let revision = json!({ "type": "string", "description": "Read an earlier revision from this session instead of the current graph" });
+    let base_revision = json!({ "type": "string", "description": "The revision this edit is based on; refused if the graph has changed since. Default: the last one you were shown" });
+    let key = json!({ "type": "string", "description": "Any unique string. Retrying the same call with the same key cannot apply it twice" });
     let mut tools: Vec<Value> = ai::tools()
         .as_array()
         .expect("a list")
@@ -322,15 +394,19 @@ fn tools() -> Vec<Value> {
             if t["name"].as_str().is_some_and(|n| READS.contains(&n)) {
                 properties["revision"] = revision.clone();
             } else {
-                properties["base_revision"] = json!({ "type": "string", "description": "The revision this edit is based on; refused if the graph has changed since. Default: the last one you were shown" });
-                properties["idempotency_key"] = json!({ "type": "string", "description": "Any unique string. Retrying the same call with the same key cannot apply it twice" });
+                properties["base_revision"] = base_revision.clone();
+                properties["idempotency_key"] = key.clone();
             }
             json!({ "name": t["name"], "description": t["description"], "inputSchema": schema })
         })
         .collect();
     tools.extend([
+        json!({ "name": "restore", "description": "Put the graph back as it was at an earlier revision of this session, such as before an edit that went wrong. This is an edit too, so it can be undone the same way.", "inputSchema": {
+            "type": "object",
+            "properties": { "revision": { "type": "string", "description": "The revision to go back to" }, "base_revision": base_revision, "idempotency_key": key },
+            "required": ["revision"],
+        } }),
         json!({ "name": "open", "description": "Open a Solidweave graph file (.swv), or start an empty one at that path. Later edits are saved to it.", "inputSchema": path("Path of the .swv file") }),
-        json!({ "name": "get_graph", "description": "The graph's text form, revision and check report.", "inputSchema": { "type": "object", "properties": { "revision": revision } } }),
         json!({ "name": "guide", "description": "How Solidweave graphs work, and every node type with its ports.", "inputSchema": { "type": "object", "properties": {} } }),
         json!({ "name": "export", "description": "Write the graph's result solids to a .usda or binary .usdc (OpenUSD BrepArray) or .stl file.", "inputSchema": path("Path ending in .usda, .usdc or .stl") }),
     ]);
@@ -381,11 +457,14 @@ mod tests {
         let init = s.handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26" } })).unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(init["result"]["serverInfo"]["name"], "solidweave");
-        assert!(init["result"]["instructions"].as_str().unwrap().contains("SolidDifference(A: Solid, B: Solid)"));
+        // Clients cut long instructions; these must arrive whole and say where the rest is.
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.len() < 2500 && instructions.contains("Call `guide` before"), "{} bytes", instructions.len());
+        assert!(call(&mut s, "guide", json!({})).1.contains("SolidDifference(A: Solid, B: Solid)"));
         assert_eq!(s.handle(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })), None);
         let list = s.handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["write_graph", "patch", "add_node", "remove_node", "connect", "set_input", "disconnect", "set_slider", "set_name", "check", "inspect", "check_fit", "render", "open", "get_graph", "guide", "export"]);
+        assert_eq!(names, ["write_graph", "patch", "add_node", "remove_node", "connect", "set_input", "disconnect", "set_slider", "set_name", "check", "get_graph", "inspect", "check_fit", "render", "restore", "open", "guide", "export"]);
         assert!(list["result"]["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["type"] == "object"));
         let unknown = s.handle(&json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" })).unwrap();
         assert_eq!(unknown["error"]["code"], -32601);
@@ -531,11 +610,12 @@ mod tests {
         call(&mut s, "set_slider", json!({ "node": "n0", "value": 4 }));
         for tool in ["get_graph", "check"] {
             let (ok, text) = call(&mut s, tool, json!({ "revision": base }));
-            assert!(ok && text.contains("value=2") && text.contains("volume 33.5103"), "{text}");
+            assert!(ok && text.contains("volume 33.5103"), "{text}");
+            assert_eq!(text.contains("value=2"), tool == "get_graph", "{text}");
         }
         let (ok, text) = call(&mut s, "inspect", json!({ "node": "n0", "revision": base }));
         assert!(ok && text.ends_with("N (Number): 1 item\n  [0] 2\n"), "{text}");
-        assert!(call(&mut s, "check", json!({})).1.contains("value=4"));
+        assert!(call(&mut s, "check", json!({})).1.contains("volume 268.0826"));
         assert!(!call(&mut s, "check", json!({ "revision": "0123" })).0);
     }
 
@@ -566,7 +646,7 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         let (ok, text) = call(&mut s, "write_graph", json!({ "text": "n0 = Rectangle()" }));
         assert!(!ok && text.starts_with("the edit was not made: could not write"), "{text}");
-        assert_eq!(s.revisions.record(&s.graph), base);
+        assert_eq!(s.record(), base);
     }
 
     #[test]
@@ -579,6 +659,62 @@ mod tests {
         let (ok, text) = call(&mut s, "patch", json!({ "ops": [add, { "op": "connect", "from": "x.N", "to": "n1.x" }] }));
         assert!(ok && text.contains("Problems:\n  none"), "{text}");
         assert!(std::fs::read_to_string(&path).unwrap().contains("n1 = Sphere(x=n2.N,"));
+    }
+
+    #[test]
+    fn an_edit_says_what_it_did_to_the_results_and_how_to_undo_it() {
+        let (mut s, _, base) = ball("changes");
+        let (_, text) = call(&mut s, "set_slider", json!({ "node": "n0", "value": 4 }));
+        assert!(text.contains("Results changed:\n  n1 Sphere: volume 268.0826, was 33.5103 (+700.0%)"), "{text}");
+        assert!(text.contains(&format!("To undo this, restore {base}.")), "{text}");
+        // An edit that changes nothing has nothing to undo.
+        let (_, text) = call(&mut s, "set_slider", json!({ "node": "n0", "value": 4 }));
+        assert!(!text.contains("restore"), "{text}");
+        let (_, text) = call(&mut s, "remove_node", json!({ "node": "n1" }));
+        assert!(text.contains("GONE: n1 Sphere is no longer a result: it was removed"), "{text}");
+    }
+
+    #[test]
+    fn restore_brings_back_an_earlier_graph_and_its_layout() {
+        let (mut s, path, _) = ball("restore");
+        let laid_out = "n0 = Slider(value=2, range=0..5)  # @ 10,20\nn1 = Sphere(x=0, y=0, z=0, radius=n0.N)  # @ 30,40\n";
+        std::fs::write(&path, laid_out).unwrap();
+        let (_, text) = call(&mut s, "get_graph", json!({}));
+        let first = revision_in(&text);
+        let (_, text) = call(&mut s, "write_graph", json!({ "text": "n0 = Slider(value=5, range=0..5)" }));
+        let second = revision_in(&text);
+        // The user moves the node that is in both.
+        std::fs::write(&path, "n0 = Slider(value=5, range=0..5)  # @ 70,80\n").unwrap();
+        let (ok, text) = call(&mut s, "restore", json!({ "revision": first }));
+        assert!(ok && text.contains("NEW: n1 Sphere") && text.contains("added   n1 = Sphere"), "{text}");
+        assert_eq!(revision_in(&text), first);
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(file.ends_with(&laid_out.replace("10,20", "70,80")), "{file}");
+        // It is an edit like any other: it can be undone, and a stale one is refused.
+        assert!(call(&mut s, "restore", json!({ "revision": second })).0);
+        std::fs::write(&path, BALL).unwrap();
+        let (ok, text) = call(&mut s, "restore", json!({ "revision": first }));
+        assert!(!ok && text.starts_with("CONFLICT_STALE_REVISION"), "{text}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), BALL);
+        let (ok, text) = call(&mut s, "restore", json!({ "revision": "0123" }));
+        assert!(!ok && text.starts_with("revision 0123 is not remembered"), "{text}");
+    }
+
+    #[test]
+    fn check_leaves_the_graph_out_but_tells_the_users_changes() {
+        let (mut s, path, _) = ball("news");
+        let (_, text) = call(&mut s, "check", json!({}));
+        assert!(text.contains("volume 33.5103") && !text.contains("range="), "{text}");
+        std::fs::write(&path, BALL.replace("value=2", "value=3")).unwrap();
+        let (_, text) = call(&mut s, "check", json!({}));
+        assert!(text.contains("The user changed the graph") && text.contains("to n0 = Slider(value=3"), "{text}");
+        assert!(!call(&mut s, "check", json!({})).1.contains("The user changed"));
+        // Having been told, the client may edit.
+        assert!(call(&mut s, "set_slider", json!({ "node": "n0", "value": 4 })).0);
+        // What cannot be told must be read first.
+        s.shown = "0123".into();
+        assert!(call(&mut s, "check", json!({})).1.contains("read it with get_graph"));
+        assert!(!call(&mut s, "set_slider", json!({ "node": "n0", "value": 1 })).0);
     }
 
     #[test]

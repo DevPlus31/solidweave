@@ -9,7 +9,7 @@
 //! It covers nodes, settings and wires. Canvas positions and comments are
 //! left out: dragging a node about does not invalidate an AI's edit.
 
-use crate::document::graph_text;
+use crate::document::{Positions, graph_text};
 use node_graph::Graph;
 use std::collections::{BTreeMap, VecDeque};
 
@@ -49,23 +49,36 @@ fn diff(old: &str, new: &str) -> String {
     out
 }
 
+struct Seen {
+    id: String,
+    text: String,
+    /// Where its nodes last were on the canvas.
+    layout: Positions,
+}
+
 /// The last few revisions seen, so a conflict can say what changed and an
-/// older one can still be read.
+/// older one can still be read or brought back.
 #[derive(Default)]
 pub struct Revisions {
-    /// (revision, graph text), oldest first.
-    seen: VecDeque<(String, String)>,
+    /// Oldest first.
+    seen: VecDeque<Seen>,
 }
 
 impl Revisions {
-    const LIMIT: usize = 64;
+    pub const LIMIT: usize = 64;
 
-    /// The graph's revision, remembered with its text.
-    pub fn record(&mut self, graph: &Graph) -> String {
+    /// The graph's revision, remembered with its text and layout.
+    pub fn record(&mut self, graph: &Graph, layout: &Positions) -> String {
         let text = canonical(graph);
         let id = hash(&text);
-        self.seen.retain(|(i, _)| *i != id);
-        self.seen.push_back((id.clone(), text));
+        let mut layout = layout.clone();
+        if let Some(i) = self.seen.iter().position(|s| s.id == id) {
+            // A graph just written has no layout yet; keep the one it had.
+            for (node, at) in self.seen.remove(i).expect("just found").layout {
+                layout.entry(node).or_insert(at);
+            }
+        }
+        self.seen.push_back(Seen { id: id.clone(), text, layout });
         if self.seen.len() > Self::LIMIT {
             self.seen.pop_front();
         }
@@ -74,7 +87,12 @@ impl Revisions {
 
     /// The graph text at a revision, if it is still remembered.
     pub fn text(&self, id: &str) -> Option<&str> {
-        self.seen.iter().find(|(i, _)| i == id).map(|(_, t)| t.as_str())
+        self.seen.iter().find(|s| s.id == id).map(|s| s.text.as_str())
+    }
+
+    /// Where the nodes of a revision were, if it is still remembered.
+    pub fn layout(&self, id: &str) -> Option<&Positions> {
+        self.seen.iter().find(|s| s.id == id).map(|s| &s.layout)
     }
 
     /// What changed between two revisions; `None` if either is forgotten.
@@ -91,7 +109,7 @@ mod tests {
     const TEXT: &str = "n0 = Slider(value=1, range=0..10)\nn1 = Sphere(radius=n0.N)\nn2 = Circle(radius=n0.N)\n";
 
     fn revision(text: &str) -> String {
-        Revisions::default().record(&Graph::from_text(text).unwrap())
+        Revisions::default().record(&Graph::from_text(text).unwrap(), &Positions::new())
     }
 
     #[test]
@@ -100,7 +118,7 @@ mod tests {
         g.disconnect(NodeId(1), 3);
         g.connect(NodeId(0), 0, NodeId(1), 3).unwrap();
         assert_ne!(graph_text(&g), graph_text(&Graph::from_text(TEXT).unwrap()), "the plain text does differ");
-        assert_eq!(Revisions::default().record(&g), revision(TEXT));
+        assert_eq!(Revisions::default().record(&g, &Positions::new()), revision(TEXT));
         // Positions and comments do not count either; values do.
         assert_eq!(revision(&TEXT.replace("N)", "N)  # @ 10,20")), revision(TEXT));
         assert_ne!(revision(&TEXT.replace("value=1", "value=2")), revision(TEXT));
@@ -115,8 +133,8 @@ mod tests {
     #[test]
     fn diffs_name_each_node_that_changed() {
         let mut r = Revisions::default();
-        let a = r.record(&Graph::from_text(TEXT).unwrap());
-        let b = r.record(&Graph::from_text("n0 = Slider(value=4, range=0..10)\nn1 = Sphere(radius=n0.N)\nn3 = Rectangle()").unwrap());
+        let a = r.record(&Graph::from_text(TEXT).unwrap(), &Positions::new());
+        let b = r.record(&Graph::from_text("n0 = Slider(value=4, range=0..10)\nn1 = Sphere(radius=n0.N)\nn3 = Rectangle()").unwrap(), &Positions::new());
         let expected = [
             "  changed n0 = Slider(value=1, range=0..10)",
             "       to n0 = Slider(value=4, range=0..10)",
@@ -131,7 +149,7 @@ mod tests {
     fn only_the_latest_revisions_are_kept() {
         let mut r = Revisions::default();
         let slider = |i: usize| Graph::from_text(&format!("n0 = Slider(value={i}, range=0..100)")).unwrap();
-        let ids: Vec<String> = (0..=Revisions::LIMIT).map(|i| r.record(&slider(i))).collect();
+        let ids: Vec<String> = (0..=Revisions::LIMIT).map(|i| r.record(&slider(i), &Positions::new())).collect();
         assert!(r.text(&ids[0]).is_none() && r.text(&ids[1]).is_some());
     }
 }

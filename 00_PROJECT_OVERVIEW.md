@@ -99,20 +99,32 @@ The desktop editor: `cargo run -p cad_app`.
   counted. Not run against the API yet.
 - MCP server `solidweave-mcp` (`mcp.rs`, JSON-RPC over stdio, registered in
   `.mcp.json`): the same tools for an outside AI client such as Claude Code,
-  plus `open`, `get_graph`, `guide` and `export`. Every edit is saved to the
+  plus `open`, `restore`, `guide` and `export`. Every edit is saved to the
   open `.swv` file. The editor watches its open file and reloads it when it
   changes on disk (one undo step; if there are unsaved edits it only warns),
   and the server reads back edits the editor saved, so a person and an AI
   can work on the same part.
+- What the AI reads back (`node_graph/src/changes.rs`, `ai.rs`, `mcp.rs`):
+  `check` judges the graph as it is, so it called a surfboard without its
+  hull sound: the steps before the hull had become results. Each edit's reply
+  therefore says which results are gone, new or of another size, and `check`
+  notes results without a name when others have one. `check` leaves out the
+  graph's text, which `get_graph` gives (5,000 characters instead of 19,700
+  on the surfboard), but tells what the user changed. The price is that a
+  single edit now evaluates the graph (about 1 s for a surfboard slider;
+  the `check` after it is then quick). The server's
+  instructions are short because Claude Code cut the former ones at about
+  4,050 characters, in the middle of the node list; that list is in `guide`.
 - Revisions (`revision.rs`): the editor and the server share only the file,
   so a revision is a hash of the graph (nodes, settings, wires; not canvas
   positions), not a counter. Every MCP edit has a base: `base_revision`, or
   the last revision the client was shown. If the user saved a change since,
   the edit is refused with `CONFLICT_STALE_REVISION` and a node-by-node diff.
   `idempotency_key` makes a retry safe; `check` and `get_graph` can read any
-  of the last 64 revisions; `patch` applies several commands or none and
-  returns the check report. Files are written to a temporary file and
-  renamed, so neither side reads a half-written one.
+  of the last 64 revisions, and `restore` puts one back with its layout, as
+  an edit of its own; `patch` applies several commands or none. Files are
+  written to a temporary file and renamed, so neither side reads a
+  half-written one.
 - Autosave (`app.rs`, on by default, File → Autosave): edits to an open file
   are saved when the pointer gesture or assistant turn that made them ends,
   so the server sees them. If the file holds something the editor has not

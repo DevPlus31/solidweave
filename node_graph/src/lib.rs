@@ -9,6 +9,7 @@
 //!   fit.rs   : do the parts overlap, now and over the sliders' ranges
 //!   command.rs: named edits for an AI, and the check report it reads back
 
+pub mod changes;
 pub mod command;
 pub mod fit;
 mod formula;
@@ -18,6 +19,7 @@ pub mod nodes;
 pub mod text;
 pub mod value;
 
+pub use changes::Results;
 pub use command::{Command, Report, catalog};
 pub use fit::FitReport;
 pub use graph::{Graph, NodeId, Wire};

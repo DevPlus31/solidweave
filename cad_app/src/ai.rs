@@ -16,7 +16,7 @@ use crate::document::graph_text;
 use crate::render::{self, Options};
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
-use node_graph::{Command, Graph, NodeId, catalog};
+use node_graph::{Command, Graph, NodeId, Report, Results, catalog};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -118,6 +118,8 @@ impl Assistant {
         }
         self.messages.push(json!({ "role": "assistant", "content": content }));
         let mut results = Vec::new();
+        let before = graph.results_now();
+        let mut last_edit = None;
         for block in content {
             match block.get("type").and_then(Value::as_str) {
                 Some("text") => {
@@ -130,6 +132,9 @@ impl Assistant {
                     let name = block["name"].as_str().unwrap_or("");
                     let ToolReply { entry, text, png } = run_tool(graph, name, &block["input"]);
                     let ok = !matches!(entry, Entry::Refused(_));
+                    if matches!(entry, Entry::Edit(_)) {
+                        last_edit = Some(results.len());
+                    }
                     self.log.push(entry);
                     let content = match png {
                         None => json!(text),
@@ -147,6 +152,11 @@ impl Assistant {
                 }
                 _ => {}
             }
+        }
+        // Once for all the edits of a reply: each comparison evaluates the graph.
+        if let Some(i) = last_edit {
+            let text = format!("{}\n{}", results[i]["content"].as_str().unwrap_or(""), changes(graph, &before));
+            results[i]["content"] = json!(text.trim_end());
         }
         if !results.is_empty() {
             self.messages.push(json!({ "role": "user", "content": results }));
@@ -206,6 +216,12 @@ pub struct ToolReply {
     pub png: Option<Vec<u8>>,
 }
 
+/// What edits made since `before` did to the results, for the model to read.
+pub fn changes(graph: &mut Graph, before: &Results) -> String {
+    let lines = graph.changes_since(before);
+    if lines.is_empty() { "Results: unchanged\n".into() } else { format!("Results changed:\n  {}\n", lines.join("\n  ")) }
+}
+
 pub fn base64(bytes: &[u8]) -> String {
     BASE64_STANDARD.encode(bytes)
 }
@@ -262,7 +278,10 @@ fn run_text_tool(graph: &mut Graph, name: &str, input: &Value) -> (Entry, String
     }
     if name == "check" {
         let report = graph.check();
-        return (Entry::Check(report.to_string()), state(graph));
+        return (Entry::Check(report.to_string()), report.to_string());
+    }
+    if name == "get_graph" {
+        return (Entry::Check("read the graph".into()), state(graph));
     }
     if name == "inspect" {
         let id = input.get("node").and_then(Value::as_str).ok_or_else(|| "inspect needs a string 'node'".to_string()).and_then(node_id);
@@ -284,7 +303,13 @@ fn run_text_tool(graph: &mut Graph, name: &str, input: &Value) -> (Entry, String
     }
     if name == "patch" {
         return match patch(graph, input) {
-            Ok(done) => (Entry::Edit(done.clone()), format!("{done}\n\nCheck:\n{}", graph.check())),
+            Ok(done) => {
+                // Not the whole report: what changed is told by `changes`.
+                let Report { problems, notes, .. } = graph.check();
+                let list = |title: &str, lines: Vec<String>| if lines.is_empty() { String::new() } else { format!("\n{title}:\n  {}", lines.join("\n  ")) };
+                let problems = if problems.is_empty() { vec!["none".to_string()] } else { problems };
+                (Entry::Edit(done.clone()), format!("{done}{}{}", list("Problems", problems), list("Notes", notes)))
+            }
             Err(e) => (Entry::Refused(e.clone()), e),
         };
     }
@@ -405,7 +430,8 @@ Solids that only touch along a line or at a point cannot be joined: overlap them
 gives a solid in separate pieces; the check says so, as it is seldom what is wanted.
 
 Work like this: build the part with the tools (write_graph is quickest for a new part; patch for a \
-change that takes several edits; the other tools for a single edit), then call check and fix every problem it lists. \
+change that takes several edits; the other tools for a single edit). Each edit's reply says how the results changed: one that is GONE, or a NEW one you \
+did not mean to make, is usually a wire or node lost by mistake. Then call check and fix every problem it lists. \
 Then look at it with render, from more than one side, and with a section if it has an inside: check cannot tell a wrong \
 shape from a right one. If there are several parts, or Sliders with ranges that could break it, call check_fit. \
 When a size or position is not what you meant, inspect the nodes that lead to it. Keep node ids stable when editing. When \
@@ -436,7 +462,7 @@ pub fn tools() -> Value {
         ),
         tool(
             "patch",
-            "Apply several edits together: all of them, or none if one is refused. Returns the check report. \
+            "Apply several edits together: all of them, or none if one is refused. Returns every problem and how the results changed. \
 Each op has the fields of the tool it is named after. add_node can also name its node with 'as'; later ops \
 in the same patch use that name as the node id, e.g. {op: add_node, type: Slider, as: h}, {op: connect, from: h.N, to: n4.height}.",
             json!({ "ops": { "type": "array", "minItems": 1, "items": {
@@ -481,7 +507,8 @@ in the same patch use that name as the node id, e.g. {op: add_node, type: Slider
             json!({ "node": node, "name": { "type": "string" } }),
             &["node", "name"],
         ),
-        tool("check", "Evaluate the graph. Returns its text form, the solids it makes and every problem.", json!({}), &[]),
+        tool("check", "Evaluate the graph. Returns the solids it makes and every problem.", json!({}), &[]),
+        tool("get_graph", "The whole graph in its text form, then what check returns. Long for a large part: after your own edits, check is enough.", json!({}), &[]),
         tool("inspect", "What one node makes, with sizes and positions: also steps that check does not list, such as a profile, a boolean's cutter or a list of numbers.", json!({ "node": node }), &["node"]),
         tool(
             "check_fit",
@@ -629,7 +656,7 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
     }
 
     #[test]
-    fn a_patch_builds_with_names_and_reports_the_check() {
+    fn a_patch_builds_with_names_and_reports_problems() {
         let mut g = Graph::from_text(PLATE).unwrap();
         let ops = json!({ "ops": [
             { "op": "add_node", "type": "Slider", "as": "r" },
@@ -640,8 +667,7 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
         ] });
         let ToolReply { entry, text, .. } = run_tool(&mut g, "patch", &ops);
         assert!(matches!(entry, Entry::Edit(_)), "{entry:?}");
-        assert!(text.contains("wired n5.N into n6.radius") && text.contains("n4 Extrude: solid, volume 4800"), "{text}");
-        assert!(text.contains("Problems:\n  none"), "{text}");
+        assert!(text.contains("wired n5.N into n6.radius") && text.ends_with("Problems:\n  none"), "{text}");
     }
 
     #[test]
@@ -680,7 +706,7 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
         assert_eq!(body["model"], "test-model");
         assert!(body["system"].as_str().unwrap().contains("Extrude(profile: Profile, height: Number = 1) -> S: Solid"));
         let tools: Vec<&str> = body["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(tools, ["write_graph", "patch", "add_node", "remove_node", "connect", "set_input", "disconnect", "set_slider", "set_name", "check", "inspect", "check_fit", "render"]);
+        assert_eq!(tools, ["write_graph", "patch", "add_node", "remove_node", "connect", "set_input", "disconnect", "set_slider", "set_name", "check", "get_graph", "inspect", "check_fit", "render"]);
         let prompt = last_message(&next)["content"].as_str().unwrap();
         assert!(prompt.starts_with("make it 8 thick\n\nCurrent graph:\nn0 = Slider"), "{prompt}");
         assert!(prompt.contains("n4 Extrude: solid, volume 3000"), "{prompt}");
@@ -698,12 +724,29 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
         let next = ai.receive(&mut g, &reply(vec![tool_use("t2", "set_slider", json!({ "node": "n3", "value": 8 })), tool_use("t3", "check", json!({}))]));
         let results = last_message(&next)["content"].as_array().unwrap();
         assert_eq!(results.len(), 2, "one result per call, in one message");
+        assert!(results[0]["content"].as_str().unwrap().ends_with("(+60.0%); box (0, 0, 0) to (30, 20, 8), was (0, 0, 0) to (30, 20, 5)"), "{}", results[0]);
         assert!(results[1]["content"].as_str().unwrap().contains("volume 4800"));
         assert_eq!(ai.receive(&mut g, &reply(vec![text("A 30 x 20 x 8 plate.")])), Next::Done);
         assert_eq!(g.result_solids()[0].1.volume(), 4800.0);
         assert!(matches!(&ai.log[..], [
             Entry::Prompt(_), Entry::Reply(_), Entry::Edit(_), Entry::Edit(_), Entry::Check(_), Entry::Reply(_), Entry::Check(_)
         ]), "{:#?}", ai.log);
+    }
+
+    #[test]
+    fn a_reply_with_several_edits_is_told_once_what_they_did() {
+        let mut g = Graph::from_text(PLATE).unwrap();
+        let mut ai = Assistant::new("m");
+        ai.start("another", &mut g);
+        let next = ai.receive(&mut g, &reply(vec![
+            tool_use("t1", "remove_node", json!({ "node": "n4" })),
+            tool_use("t2", "add_node", json!({ "type": "Sphere" })),
+            tool_use("t3", "set_slider", json!({ "node": "n9", "value": 1 })),
+        ]));
+        let results = last_message(&next)["content"].as_array().unwrap();
+        let text = |i: usize| results[i]["content"].as_str().unwrap();
+        assert!(!text(0).contains("Results") && !text(2).contains("Results"), "{results:?}");
+        assert!(text(1).contains("GONE: n4 Extrude") && text(1).contains("NEW: n5 Sphere"), "{results:?}");
     }
 
     #[test]

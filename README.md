@@ -84,6 +84,7 @@ reloads on every change. Install the server again after its code changes.
 | `guide`, `get_graph` | How graphs work and every node type; the graph as text |
 | `write_graph`, `patch` | Write a whole part; make several edits, or none if one fails |
 | `add_node`, `remove_node`, `connect`, `set_input`, `disconnect`, `set_slider`, `set_name` | Single edits; `set_input` gives a number or a formula |
+| `restore` | Go back to an earlier revision, with its layout |
 | `check`, `inspect` | What the graph makes and what is wrong; what one node makes |
 | `check_fit` | Which parts overlap, and what breaks at the ends of the sliders' ranges |
 | `render` | A picture: nine views, sections, chosen parts, close-ups |

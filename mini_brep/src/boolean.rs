@@ -58,13 +58,11 @@ impl Brep {
             b.validate().map_err(BooleanError::InvalidInput)?;
         }
         // Tolerances scale with the model, as split points carry rounding.
-        let scale = [self, other]
-            .iter()
-            .filter_map(|b| b.bounding_box())
-            .map(|(lo, hi)| (hi - lo).length())
-            .fold(1.0_f64, f64::max);
+        let boxes: Vec<(Vec3, Vec3)> = [self, other].iter().filter_map(|b| b.bounding_box()).collect();
+        let scale = boxes.iter().map(|&(lo, hi)| (hi - lo).length()).fold(1.0_f64, f64::max);
+        let curved = || crate::curved::boolean(self, other, op, &boxes, scale);
         if [self, other].iter().flat_map(|b| &b.faces).any(|f| !matches!(f.surface, Surface::Plane { .. })) {
-            return crate::curved::boolean(self, other, op, scale);
+            return curved();
         }
         let eps = 1e-9 * scale;
 
@@ -103,7 +101,7 @@ impl Brep {
         }
         // Clipping into many slivers can leave gaps that do not weld. The
         // other method cuts each face only once, and says where solids touch.
-        rebuild(a.all_polygons(), 100.0 * eps).or_else(|_| crate::curved::boolean(self, other, op, scale))
+        rebuild(a.all_polygons(), 100.0 * eps).or_else(|_| curved())
     }
 }
 

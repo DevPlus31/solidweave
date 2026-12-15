@@ -8,7 +8,7 @@
 use crate::kernel::{BooleanOp, Kernel};
 use crate::value::{Data, Kind, Value};
 use mini_brep::{Profile, Ring, Vec3};
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct Port {
@@ -25,7 +25,7 @@ fn num(name: &'static str, default: f64) -> Port {
     Port { name, kind: Kind::Number, default: Some(Value::Number(default)) }
 }
 
-pub trait NodeType {
+pub trait NodeType: Send + Sync {
     fn name(&self) -> &'static str;
     fn description(&self) -> &'static str;
     fn inputs(&self) -> Vec<Port>;
@@ -152,7 +152,7 @@ impl NodeType for MassAddition {
 // ───────────────────────── Geometry ───────────────────────────
 
 fn profile(outer: Ring) -> Value {
-    Value::Profile(Rc::new(Profile::new(outer)))
+    Value::Profile(Arc::new(Profile::new(outer)))
 }
 
 pub struct Rectangle;
@@ -216,7 +216,7 @@ impl NodeType for Move {
     fn outputs(&self) -> Vec<Port> { vec![port("P", Kind::Profile)] }
     fn solve(&self, _: &dyn Kernel, i: &[Value]) -> Result<Vec<Value>, String> {
         let d = Vec3::new(i[1].as_number()?, i[2].as_number()?, 0.0);
-        Ok(vec![Value::Profile(Rc::new(i[0].as_profile()?.translated(d)))])
+        Ok(vec![Value::Profile(Arc::new(i[0].as_profile()?.translated(d)))])
     }
 }
 
@@ -249,7 +249,7 @@ impl NodeType for Difference {
                 let mut p = v.as_profile()?.clone();
                 p.holes.extend(holes.iter().cloned());
                 p.validate().map_err(|e| e.to_string())?;
-                Ok(Value::Profile(Rc::new(p)))
+                Ok(Value::Profile(Arc::new(p)))
             })
             .collect::<Result<Data, String>>()?;
         Ok(vec![out])
@@ -399,7 +399,7 @@ impl NodeType for UsdExport {
         if !issues.is_empty() {
             return Err(format!("export failed validation: {}", issues.join("; ")));
         }
-        Ok(vec![vec![Value::Text(Rc::new(text))]])
+        Ok(vec![vec![Value::Text(Arc::new(text))]])
     }
 }
 

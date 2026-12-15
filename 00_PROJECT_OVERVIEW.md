@@ -278,8 +278,9 @@ export).
   range, one at a time. It reports only what is new there: problems,
   overlaps, and changes in the number of pieces or hollows. Parts that touch do
   not overlap; where the kernel refuses a pair that nearly touches, the report
-  says it could not tell. It puts the results back afterwards instead of
-  recomputing. Combinations of sliders are not tried. It stops after
+  says it could not tell. Each trial is a copy of the graph that shares what
+  the slider does not move, so trials run side by side and unchanged parts are
+  not validated again. Combinations of sliders are not tried. It stops after
   `max_seconds` and lists what it did not get to.
 - Any node can have a name (`set_label`, the AI's `set_name` tool), written
   `n3 = Slider(name="plate thickness", value=6, range=1..20)` and shown in the
@@ -378,7 +379,11 @@ and `brep_geometry_validator.exe` need a built SMLib; see `CLAUDE.md`.
 `e_surfboard.swv` is the largest part so far: 318 nodes (16 sliders), 33
 solids in 26 named parts. It had 599 nodes before inputs could be constants;
 `check` reports the same volume, area, box and counts for every solid.
-`check_fit` is clean over all 32 slider ends (90 s in a release build).
+`check_fit` is clean over all 32 slider ends: about 9 s in a release build on
+8 cores, 84 s before 2026-12-15, when it ran out of its default 20 s. The
+kernel's part (`curved.rs`) took it to 54 s, before trials ran side by side: curves where two surfaces cross
+are dropped if they miss the box both faces are in, a face nothing crosses is
+placed by a point of its edge, and an empty intersection needs no volumes.
 
 The same graph always exports the same bytes, in debug and release builds
 (`.usda`, `.usdc` and `.stl`; tried on this machine only), so design files can be

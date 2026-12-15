@@ -13,7 +13,7 @@ fn cores() -> usize {
 /// `f(index, item)` for every item. Starting threads takes a fraction of a
 /// millisecond, so say how many of the items are slow (a millisecond or so):
 /// with fewer than two, all are done on the spot.
-pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], slow: usize, f: impl Fn(usize, &T) -> R + Sync) -> Vec<R> {
+pub fn par_map<T: Sync, R: Send>(items: &[T], slow: usize, f: impl Fn(usize, &T) -> R + Sync) -> Vec<R> {
     let threads = cores().min(items.len()).min(slow);
     if threads < 2 {
         return items.iter().enumerate().map(|(i, x)| f(i, x)).collect();

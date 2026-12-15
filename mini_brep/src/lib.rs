@@ -18,7 +18,7 @@
 //! Topology lives in flat arenas (Vec) addressed by typed ids, which avoids
 //! Rc<RefCell<..>> graphs and keeps the structure easy to serialize and copy.
 
-mod parallel;
+pub mod parallel;
 mod boolean;
 mod curved;
 mod shells;

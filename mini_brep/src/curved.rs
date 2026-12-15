@@ -289,6 +289,51 @@ impl Extent {
     fn meets(&self, other: &Extent) -> bool {
         (0..3).all(|k| self.lo[k] <= other.hi[k] && other.lo[k] <= self.hi[k])
     }
+
+    /// The box two that meet have in common.
+    fn common(&self, other: &Extent) -> Extent {
+        Extent {
+            lo: [0, 1, 2].map(|k| self.lo[k].max(other.lo[k])),
+            hi: [0, 1, 2].map(|k| self.hi[k].min(other.hi[k])),
+            slack: self.slack.max(other.slack),
+        }
+    }
+
+    /// Whether a whole curve might pass through the box. Never no to one that
+    /// does; may say yes to one that only comes close.
+    fn may_hold(&self, c: &Curve) -> bool {
+        let corner = |x: [f64; 3]| Vec3::new(x[0], x[1], x[2]);
+        let (lo, hi) = (corner(self.lo), corner(self.hi));
+        let (middle, radius) = ((lo + hi) * 0.5, (hi - lo).length() / 2.0);
+        let fast = match *c {
+            Curve::Line { .. } => 1.0,
+            Curve::Circle { radius, .. } => radius,
+            Curve::Ellipse { x_radius, y_radius, .. } => x_radius.max(y_radius),
+            Curve::Traced(_) => return true,
+        };
+        // A line is in the ball round the box only this near its closest point.
+        let mut stretches = match c.period() {
+            Some(turn) => (0..8).map(|k| (turn * k as f64 / 8.0, turn * (k + 1) as f64 / 8.0)).collect(),
+            None => {
+                let t = c.param_of(middle);
+                vec![(t - radius, t + radius)]
+            }
+        };
+        let gap = |p: Vec3| {
+            let out = |x: f64, lo: f64, hi: f64| (lo - x).max(x - hi).max(0.0);
+            Vec3::new(out(p.x, lo.x, hi.x), out(p.y, lo.y, hi.y), out(p.z, lo.z, hi.z)).length()
+        };
+        while let Some((t0, t1)) = stretches.pop() {
+            let (m, reach) = ((t0 + t1) / 2.0, fast * (t1 - t0) / 2.0);
+            match gap(c.point_at(m)) {
+                g if g > reach => {}
+                // Through it, or so close that it makes no difference.
+                g if g == 0.0 || reach < 1e-3 * radius => return true,
+                _ => stretches.extend([(t0, m), (m, t1)]),
+            }
+        }
+        false
+    }
 }
 
 /// Whether two patches with the given extents might touch. May say yes to
@@ -600,9 +645,17 @@ fn meet_patches(f: &Patch, g: &Patch, ef: &Extent, eg: &Extent, size: f64, tol: 
     if !ef.meets(eg) {
         return Ok(Meet::Apart);
     }
-    let known = meet(&f.surface(), &g.surface(), tol);
-    if !matches!(known, Meet::Other) {
-        return Ok(known);
+    match meet(&f.surface(), &g.surface(), tol) {
+        Meet::Other => {}
+        Meet::Cross(mut curves, points) => {
+            let common = ef.common(eg);
+            curves.retain(|c| common.may_hold(c));
+            // Looking closer is worth it only for an outline that is slow to cut.
+            let slow = f.is_trimmed() || g.is_trimmed();
+            let apart = curves.is_empty() || (slow && !may_meet(f, g, ef, eg));
+            return Ok(if apart { Meet::Apart } else { Meet::Cross(curves, points) });
+        }
+        known => return Ok(known),
     }
     if !may_meet(f, g, ef, eg) {
         return Ok(Meet::Apart);
@@ -1445,6 +1498,20 @@ fn classify<'a>(
                 Meet::Other => unreachable!("resolved by meet_patches"),
             }
         }
+        // A point where the other solid just touches would not do.
+        let clear = |p: Vec3| other.iter().all(|g| g.surface().distance(p) > 100.0 * tol || g.place(p, tol) == Place::Out);
+        let side_of = |points: &[Vec3]| {
+            let answer = points.iter().filter(|&&p| clear(p)).take(5).find_map(|&p| inside(other, p, size, tol));
+            answer.map(|inside| if inside { Side::Inside } else { Side::Outside })
+        };
+        // A face that nothing crosses is all on one side, its edges too, and
+        // points of them are far quicker to find than points within it.
+        if cuts.is_empty() && same.is_empty() && let Patch::Flat { .. } | Patch::Trimmed { .. } = f {
+            let points: Vec<Vec3> = f.edges(tol).iter().map(|a| a.point(0.5)).collect();
+            if let Some(side) = side_of(&points) {
+                return Ok(vec![(f.clone(), side)]);
+            }
+        }
         let grid = if let Patch::Curved { surface, sense, rect } = f { cut_grid(f, surface, *sense, *rect, &cuts, &same, other, tol) } else { None };
         // Cells, each with points to test.
         let cells: Vec<(Patch, Vec<Vec3>)> = if let Some(cells) = grid {
@@ -1485,13 +1552,7 @@ fn classify<'a>(
             let side = if let Some(&g) = on {
                 if f.outward(first).dot(other[g].outward(first)) > 0.0 { Side::OnSame } else { Side::OnOpposite }
             } else {
-                // A point where the other solid just touches would not do.
-                let clear = |p: Vec3| other.iter().all(|g| g.surface().distance(p) > 100.0 * tol || g.place(p, tol) == Place::Out);
-                let answer = points.iter().filter(|&&p| clear(p)).take(5).find_map(|&p| inside(other, p, size, tol));
-                match answer.ok_or_else(|| failed("cannot tell which side a piece of a face is on"))? {
-                    true => Side::Inside,
-                    false => Side::Outside,
-                }
+                side_of(&points).ok_or_else(|| failed("cannot tell which side a piece of a face is on"))?
             };
             out.push((cell, side));
         }
@@ -1603,15 +1664,15 @@ fn turned_over(loops: &[Vec<Arc>]) -> Outline {
     loops.iter().map(|lp| lp.iter().rev().map(Arc::reversed).collect()).collect()
 }
 
-pub(crate) fn boolean(a: &Brep, b: &Brep, op: BooleanOp, size: f64) -> Result<Brep, BooleanError> {
+/// `boxes` are the bounding boxes of the two.
+pub(crate) fn boolean(a: &Brep, b: &Brep, op: BooleanOp, boxes: &[(Vec3, Vec3)], size: f64) -> Result<Brep, BooleanError> {
     let tol = 1e-8 * size;
     let (mut pa, mut pb) = (patches(a), patches(b));
     align_spheres(&mut pa, &pb, tol);
     align_spheres(&mut pb, &pa, tol);
     // Rays must reach across both solids wherever they are.
     let reach = {
-        let boxes = [a, b].map(|s| s.bounding_box());
-        let corners: Vec<Vec3> = boxes.into_iter().flatten().flat_map(|(lo, hi)| [lo, hi]).collect();
+        let corners: Vec<Vec3> = boxes.iter().flat_map(|&(lo, hi)| [lo, hi]).collect();
         corners.iter().flat_map(|p| corners.iter().map(move |q| (*p - *q).length())).fold(size, f64::max)
     };
     // Both solids are cut along the very same curves.
@@ -1646,6 +1707,11 @@ pub(crate) fn boolean(a: &Brep, b: &Brep, op: BooleanOp, size: f64) -> Result<Br
     check_contacts(&result, tol)?;
     check_crossings(&pa, &pb, &meets, &result, tol)?;
 
+    // Nothing in common: no volume of the two could say otherwise, and
+    // integrating them takes longer than all the rest.
+    if op == BooleanOp::Intersection && result.faces.is_empty() {
+        return Ok(result);
+    }
     // A wrong classification can still close up; its volume gives it away.
     let (va, vb, v) = (a.volume(), b.volume(), result.volume());
     let (lo, hi) = match op {
@@ -1910,6 +1976,42 @@ mod tests {
         assert!((r.volume() - volume).abs() < 1e-9 * volume.max(1.0), "{name}: volume {} not {volume}", r.volume());
         assert!((r.surface_area() - area).abs() < 1e-9 * area.max(1.0), "{name}: area {} not {area}", r.surface_area());
         assert_eq!(r.counts(), counts, "{name}");
+    }
+
+    #[test]
+    fn a_curve_is_only_dropped_if_it_misses_the_box() {
+        let cube = Extent { lo: [-1.0; 3], hi: [1.0; 3], slack: 0.0 };
+        let line = |o: Vec3, d: Vec3| Curve::Line { origin: o, dir: d.normalize() };
+        let z = v(0.0, 0.0, 1.0);
+        // A line from far away, through a corner and just past it.
+        assert!(cube.may_hold(&line(v(500.0, 0.0, 0.0), v(1.0, 0.0, 0.0))));
+        assert!(cube.may_hold(&line(v(1.99, 0.0, 0.0), v(-1.0, 1.0, 0.0))));
+        assert!(!cube.may_hold(&line(v(2.1, 0.0, 0.0), v(-1.0, 1.0, 0.0))));
+        // Circles round the box, through it, and one that only dips in.
+        assert!(!cube.may_hold(&circle(v(0.0, 0.0, 0.0), z, 1.5)));
+        assert!(cube.may_hold(&circle(v(0.0, 0.0, 0.0), z, 1.2)));
+        assert!(cube.may_hold(&circle(v(100.0, 0.0, 0.0), z, 99.01)));
+        assert!(!cube.may_hold(&circle(v(100.0, 0.0, 0.0), z, 98.9)));
+        // Whatever passes through a box, sampled finely, is never dropped.
+        let mut r = Random(7);
+        let mut held = 0;
+        for _ in 0..2000 {
+            let mut between = |lo: f64, hi: f64| lo + (hi - lo) * r.real();
+            let mut p = |k: f64| v(between(-k, k), between(-k, k), between(-k, k));
+            let (c, axis) = (p(4.0), p(1.0).normalize());
+            let x = plane_x(axis);
+            let (a, b) = (between(0.5, 5.0), between(0.1, 1.0));
+            let e = Curve::Ellipse { center: c, axis, ref_dir: x, x_radius: a, y_radius: a * b };
+            for curve in [line(c, axis), circle(c, axis, a), e] {
+                let (t0, t1) = curve.period().map_or((-12.0, 12.0), |turn| (0.0, turn));
+                let inside = |p: Vec3| [p.x, p.y, p.z].iter().all(|x| x.abs() <= 1.0);
+                if (0..500).any(|k| inside(curve.point_at(t0 + (t1 - t0) * k as f64 / 500.0))) {
+                    held += 1;
+                    assert!(cube.may_hold(&curve), "{curve:?}");
+                }
+            }
+        }
+        assert!(held > 500, "{held}");
     }
 
     #[test]
@@ -2205,7 +2307,7 @@ mod tests {
             (cube(0.0, 0.0, 0.0, 2.0), cube(5.0, 0.0, 0.0, 2.0)),
         ] {
             for op in [Union, Difference, Intersection] {
-                let (flat, curved) = (a.boolean(&b, op).unwrap(), boolean(&a, &b, op, 10.0).unwrap());
+                let (flat, curved) = (a.boolean(&b, op).unwrap(), boolean(&a, &b, op, &[&a, &b].map(|s| s.bounding_box().unwrap()), 10.0).unwrap());
                 assert_eq!(curved.counts(), flat.counts(), "{op:?}");
                 assert_eq!(curved.shells.len(), flat.shells.len(), "{op:?}");
                 assert!((curved.volume() - flat.volume()).abs() < 1e-9);

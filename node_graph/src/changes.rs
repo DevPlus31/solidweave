@@ -10,7 +10,7 @@ use crate::graph::{Graph, NodeId};
 use crate::kernel::Solid;
 use mini_brep::Vec3;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Results that only changed in size or place, listed at most; the rest are
 /// counted. Those that came or went are always listed.
@@ -24,7 +24,7 @@ pub struct Results(BTreeMap<NodeId, Made>);
 struct Made {
     type_name: &'static str,
     title: String,
-    solids: Vec<Rc<dyn Solid>>,
+    solids: Vec<Arc<dyn Solid>>,
 }
 
 impl Made {
@@ -44,7 +44,7 @@ impl Made {
 
     /// How this differs from `before`; `None` if it was not made again.
     fn change(&self, before: &Made) -> Option<String> {
-        let same = |(a, b): (&Rc<dyn Solid>, &Rc<dyn Solid>)| Rc::ptr_eq(a, b);
+        let same = |(a, b): (&Arc<dyn Solid>, &Arc<dyn Solid>)| Arc::ptr_eq(a, b);
         if self.solids.len() == before.solids.len() && self.solids.iter().zip(&before.solids).all(same) {
             return None;
         }

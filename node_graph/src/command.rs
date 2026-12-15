@@ -36,6 +36,9 @@ pub enum Command {
     SetName { node: NodeId, name: String },
 }
 
+/// The problem of a graph without results.
+pub(crate) const NO_SOLID: &str = "the graph makes no solid";
+
 impl Graph {
     /// Applies one command. `Ok` says what changed; `Err` says why nothing
     /// did and what would work instead. A refused command leaves the graph
@@ -109,37 +112,13 @@ impl Graph {
     /// Evaluates the graph and reports what it makes and what is wrong.
     pub fn check(&mut self) -> Report {
         self.evaluate();
-        let mut report = Report::default();
-        for id in self.node_ids() {
-            let ty = self.node_type(id).expect("live node");
-            let at = self.title(id);
-            // A node downstream of a failure only says "upstream failed";
-            // the failure itself is reported where it happens.
-            if let Some(e) = self.error(id).filter(|e| !e.starts_with("upstream")) {
-                report.problems.push(format!("{at}: {e}"));
-            }
-            // Some nodes treat a loose input as an empty list and still
-            // produce output (Difference cuts no holes), so only warn when
-            // the node really made nothing.
-            let made_nothing = (0..ty.outputs().len()).all(|o| self.output(id, o).is_empty());
-            for p in ty.inputs().iter().filter(|p| made_nothing && p.default.is_none()) {
-                let port = ty.inputs().iter().position(|q| q.name == p.name).expect("own port");
-                if !self.is_set(id, port) {
-                    report.problems.push(format!("{at}: input '{}' is not connected, so the node makes nothing", p.name));
-                }
-            }
-        }
+        let mut report = Report { problems: self.node_problems(), ..Default::default() };
         for (id, solid) in self.result_solids() {
-            let at = self.title(id);
-            report.results.push(format!("{at}: {}", describe_solid(solid.as_ref())));
-            // The exchange form must pass NVIDIA's rules (BA_xxx codes).
-            let brep = solid.to_brep_array("Solid");
-            for issue in usd_brep::validate(&brep).into_iter().filter(|i| i.severity == usd_brep::Severity::Failure) {
-                report.problems.push(format!("{at}: BrepArray check {issue}"));
-            }
+            report.results.push(format!("{}: {}", self.title(id), describe_solid(solid.as_ref())));
+            report.problems.extend(self.solid_problems(id, solid.as_ref()));
         }
         if report.results.is_empty() {
-            report.problems.push("the graph makes no solid".into());
+            report.problems.push(NO_SOLID.into());
         }
         let mut results: Vec<NodeId> = self.result_solids().into_iter().map(|(id, _)| id).collect();
         results.dedup();
@@ -152,6 +131,39 @@ impl Graph {
             ));
         }
         report
+    }
+
+    /// Node errors and unconnected inputs, as of the last `evaluate`.
+    pub(crate) fn node_problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for id in self.node_ids() {
+            let ty = self.node_type(id).expect("live node");
+            let at = self.title(id);
+            // A node downstream of a failure only says "upstream failed";
+            // the failure itself is reported where it happens.
+            if let Some(e) = self.error(id).filter(|e| !e.starts_with("upstream")) {
+                problems.push(format!("{at}: {e}"));
+            }
+            // Some nodes treat a loose input as an empty list and still
+            // produce output (Difference cuts no holes), so only warn when
+            // the node really made nothing.
+            let made_nothing = (0..ty.outputs().len()).all(|o| self.output(id, o).is_empty());
+            for p in ty.inputs().iter().filter(|p| made_nothing && p.default.is_none()) {
+                let port = ty.inputs().iter().position(|q| q.name == p.name).expect("own port");
+                if !self.is_set(id, port) {
+                    problems.push(format!("{at}: input '{}' is not connected, so the node makes nothing", p.name));
+                }
+            }
+        }
+        problems
+    }
+
+    /// What is wrong with a result solid: its exchange form must pass NVIDIA's
+    /// rules (BA_xxx codes).
+    pub(crate) fn solid_problems(&self, id: NodeId, solid: &dyn Solid) -> Vec<String> {
+        let issues = usd_brep::validate(&solid.to_brep_array("Solid"));
+        let failures = issues.into_iter().filter(|i| i.severity == usd_brep::Severity::Failure);
+        failures.map(|i| format!("{}: BrepArray check {i}", self.title(id))).collect()
     }
 
     /// What one node makes, step or result: its line of the text form (with

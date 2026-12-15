@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Canvas position of each node.
 pub type Positions = HashMap<NodeId, [f32; 2]>;
@@ -255,7 +255,7 @@ impl History {
 // ───────────────────────────── Results and export ─────────────────────────────
 
 /// The graph's results: solids that no other solid-making node consumes.
-pub fn result_solids(graph: &Graph) -> Vec<(NodeId, Rc<dyn Solid>)> {
+pub fn result_solids(graph: &Graph) -> Vec<(NodeId, Arc<dyn Solid>)> {
     graph.result_solids()
 }
 
@@ -273,21 +273,21 @@ pub fn previewed(graph: &Graph, choices: &PreviewChoices) -> HashSet<NodeId> {
 }
 
 /// The solids as one `.usda` layer, one BrepArray prim each, as `UsdExport` writes.
-pub fn usda(solids: &[Rc<dyn Solid>]) -> String {
+pub fn usda(solids: &[Arc<dyn Solid>]) -> String {
     usd_brep::layer_to_usda(&brep_arrays(solids))
 }
 
 /// The same layer as [`usda`], in USD's binary format.
-pub fn usdc(solids: &[Rc<dyn Solid>]) -> Vec<u8> {
+pub fn usdc(solids: &[Arc<dyn Solid>]) -> Vec<u8> {
     usd_brep::layer_to_usdc(&brep_arrays(solids))
 }
 
-fn brep_arrays(solids: &[Rc<dyn Solid>]) -> Vec<usd_brep::BrepArray> {
+fn brep_arrays(solids: &[Arc<dyn Solid>]) -> Vec<usd_brep::BrepArray> {
     solids.iter().enumerate().map(|(i, s)| s.to_brep_array(&format!("Solid_{i}"))).collect()
 }
 
 /// The solids' tessellation as ASCII STL.
-pub fn stl(solids: &[Rc<dyn Solid>]) -> String {
+pub fn stl(solids: &[Arc<dyn Solid>]) -> String {
     let mut s = String::from("solid solidweave\n");
     for [a, b, c] in solids.iter().flat_map(|solid| solid.tessellate()) {
         let n = (b - a).cross(c - a).normalize();

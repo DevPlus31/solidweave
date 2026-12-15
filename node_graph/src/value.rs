@@ -6,7 +6,7 @@
 use crate::kernel::Solid;
 use mini_brep::{Profile, Ring, Vec3};
 use std::fmt;
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -22,12 +22,12 @@ pub enum Value {
     Number(f64),
     Point(Vec3),
     /// A flat region in a plane z = const: outer boundary plus holes.
-    Profile(Rc<Profile>),
-    /// Rc so large geometry is shared between caches, not copied. Opaque, so
+    Profile(Arc<Profile>),
+    /// Arc so large geometry is shared between caches, not copied. Opaque, so
     /// any kernel's solids can flow through the graph.
-    Solid(Rc<dyn Solid>),
+    Solid(Arc<dyn Solid>),
     /// e.g. an exported .usda layer.
-    Text(Rc<String>),
+    Text(Arc<String>),
 }
 
 pub type Data = Vec<Value>;

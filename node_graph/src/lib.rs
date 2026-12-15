@@ -154,7 +154,7 @@ mod tests {
     struct NoGeometry;
     impl Kernel for NoGeometry {
         fn name(&self) -> &'static str { "none" }
-        fn extrude(&self, _: &mini_brep::Profile, _: f64) -> Result<std::rc::Rc<dyn Solid>, String> {
+        fn extrude(&self, _: &mini_brep::Profile, _: f64) -> Result<std::sync::Arc<dyn Solid>, String> {
             Err("this kernel cannot extrude".into())
         }
     }

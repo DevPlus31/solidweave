@@ -5,19 +5,23 @@
 //! them in pairs: two parts must not fill the same space, though they may
 //! touch. Then it sets each slider to either end of its range, the others
 //! staying where they are, and reports what is wrong there and was not
-//! before. Afterwards the graph is as it was.
+//! before. The graph itself does not change: each trial is a copy that shares
+//! all that does not depend on the slider, so trials can run side by side.
 
-use crate::command::num;
+use crate::command::{NO_SOLID, num};
 use crate::graph::{Graph, NodeId};
 use crate::kernel::{BooleanOp, EMPTY_RESULT, Solid};
 use mini_brep::Vec3;
+use mini_brep::parallel::par_map;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// One solid: its node, and its place in the node's list.
 type Part = (NodeId, usize);
+
+type Bounds = (Vec3, Vec3);
 
 /// What is true of a pair of parts that is not simply apart.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,7 +34,8 @@ enum Verdict {
 
 /// What is wrong at one setting of the sliders.
 struct Survey {
-    parts: BTreeMap<Part, Rc<dyn Solid>>,
+    parts: BTreeMap<Part, Arc<dyn Solid>>,
+    /// Given an earlier survey, not those of solids that are the same as there.
     problems: Vec<String>,
     pairs: BTreeMap<(Part, Part), Verdict>,
 }
@@ -82,15 +87,16 @@ impl Graph {
                 Some((value, range)) => {
                     let ends = [*range.start(), *range.end()];
                     let feeds = !self.downstream_of(id).is_empty();
-                    trials.extend(ends.into_iter().filter(|e| feeds && *e != value).map(|end| (id, value, end)));
+                    trials.extend(ends.into_iter().filter(|e| feeds && *e != value).map(|end| (id, end)));
                 }
                 None if sliders.is_some() => return Err(format!("{} is not a Slider", self.title(id))),
                 None => {}
             }
         }
         // A range of one value has one end, not two.
-        trials.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
+        trials.dedup_by(|a, b| a == b);
 
+        self.evaluate();
         let now = self.survey(None);
         let (mut found, mut unsure) = (now.problems.clone(), Vec::new());
         for (pair, verdict) in &now.pairs {
@@ -101,19 +107,21 @@ impl Graph {
         }
         let mut report = FitReport { parts: now.parts.len(), now: found, unsure, ..Default::default() };
 
-        let results = self.results();
-        for (id, value, end) in trials {
+        let graph: &Graph = self;
+        // None where there was no time.
+        let found = par_map(&trials, trials.len(), |_, &(id, end)| {
+            (start.elapsed() <= budget).then(|| {
+                let mut there = graph.trial(id, end);
+                there.evaluate();
+                there.compare(&now, &there.survey(Some((&now, &graph.downstream_of(id)))))
+            })
+        });
+        for ((id, end), findings) in trials.into_iter().zip(found) {
             let at = format!("{} = {end}", self.title(id));
-            if start.elapsed() > budget {
+            let Some(findings) = findings else {
                 report.untried.push(at);
                 continue;
-            }
-            let moved = self.downstream_of(id);
-            self.set_number(id, end)?;
-            let there = self.survey(Some((&now, &moved)));
-            let findings = self.compare(&now, &there);
-            self.set_number(id, value)?;
-            self.restore(&results);
+            };
             report.tried += 1;
             if !findings.is_empty() {
                 report.extremes.push(Extreme { at, findings });
@@ -122,10 +130,9 @@ impl Graph {
         Ok(report)
     }
 
-    /// Looks at the graph as it is now. Given an earlier survey and the nodes
-    /// changed since, pairs of unchanged parts are not compared again.
-    fn survey(&mut self, before: Option<(&Survey, &HashSet<NodeId>)>) -> Survey {
-        let problems = self.check().problems;
+    /// Looks at the graph as last evaluated. Given an earlier survey and the
+    /// nodes changed since, unchanged parts are not checked or compared again.
+    fn survey(&self, before: Option<(&Survey, &HashSet<NodeId>)>) -> Survey {
         let mut parts = BTreeMap::new();
         let mut seen: BTreeMap<NodeId, usize> = BTreeMap::new();
         for (id, solid) in self.result_solids() {
@@ -133,22 +140,30 @@ impl Graph {
             parts.insert((id, *i), solid);
             *i += 1;
         }
-        let boxes: Vec<(Part, &Rc<dyn Solid>, (Vec3, Vec3))> =
+        let same = |id: NodeId| before.is_some_and(|(_, moved)| !moved.contains(&id));
+        let mut problems = self.node_problems();
+        let changed: Vec<(NodeId, &Arc<dyn Solid>)> = parts.iter().filter(|(p, _)| !same(p.0)).map(|(p, s)| (p.0, s)).collect();
+        problems.extend(par_map(&changed, changed.len(), |_, (id, s)| self.solid_problems(*id, s.as_ref())).concat());
+        if parts.is_empty() {
+            problems.push(NO_SOLID.into());
+        }
+        let boxes: Vec<(Part, &Arc<dyn Solid>, Bounds)> =
             parts.iter().filter_map(|(&p, s)| Some((p, s, s.bounding_box()?))).collect();
         let mut pairs = BTreeMap::new();
+        let mut close = Vec::new();
         for (i, (p, a, box_a)) in boxes.iter().enumerate() {
             for (q, b, box_b) in &boxes[i + 1..] {
-                let known = before.filter(|(_, moved)| !moved.contains(&p.0) && !moved.contains(&q.0));
-                let verdict = match known {
-                    Some((earlier, _)) => earlier.pairs.get(&(*p, *q)).cloned(),
-                    None if boxes_meet(box_a, box_b) => self.overlap(a.as_ref(), b.as_ref()),
-                    None => None,
-                };
-                if let Some(v) = verdict {
-                    pairs.insert((*p, *q), v);
+                match before {
+                    Some((earlier, _)) if same(p.0) && same(q.0) => {
+                        pairs.extend(earlier.pairs.get(&(*p, *q)).map(|v| ((*p, *q), v.clone())));
+                    }
+                    _ if boxes_meet(box_a, box_b) => close.push(((*p, *q), *a, *b)),
+                    _ => {}
                 }
             }
         }
+        let verdicts = par_map(&close, close.len(), |_, (_, a, b)| self.overlap(a.as_ref(), b.as_ref()));
+        pairs.extend(close.iter().zip(verdicts).filter_map(|(c, v)| Some((c.0, v?))));
         Survey { parts, problems, pairs }
     }
 
@@ -296,6 +311,24 @@ n9 = MoveSolid(name=\"lid\", solid=n7.S, z=n8.N)
         // The graph is as it was, with nothing left to recompute.
         assert!(Graph::from_text(PEG).unwrap().to_text() == g.to_text() && !g.is_stale());
         assert_eq!(g.solids_of(NodeId(9))[0].bounding_box().unwrap().0.z, 10.0);
+    }
+
+    #[test]
+    fn a_trial_shares_what_the_slider_does_not_move() {
+        let mut g = Graph::from_text(PEG).unwrap();
+        g.evaluate();
+        let mut there = g.trial(NodeId(0), 4.0);
+        there.evaluate();
+        assert_eq!(there.last_solve_count, 2, "the circle and the peg");
+        let same = |id: usize| Arc::ptr_eq(&g.solids_of(NodeId(id))[0], &there.solids_of(NodeId(id))[0]);
+        assert!(same(4) && same(9) && !same(6));
+        // As if the slider itself had been moved.
+        let volume = |g: &Graph| g.solids_of(NodeId(6))[0].volume();
+        let found = volume(&there);
+        drop(there);
+        g.set_number(NodeId(0), 4.0).unwrap();
+        g.evaluate();
+        assert_eq!(found, volume(&g));
     }
 
     #[test]

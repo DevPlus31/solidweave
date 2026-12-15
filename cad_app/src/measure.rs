@@ -18,7 +18,7 @@ use mini_brep::Vec3;
 use node_graph::{Graph, Solid};
 use serde_json::{Value, json};
 use std::ops::AddAssign;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // ─────────────────────────── Scoring a part ───────────────────────────
@@ -45,7 +45,7 @@ struct Measures {
 
 impl Measures {
     /// None if there is no solid with a size.
-    fn of(solids: &[Rc<dyn Solid>]) -> Option<Self> {
+    fn of(solids: &[Arc<dyn Solid>]) -> Option<Self> {
         let boxes: Vec<(Vec3, Vec3)> = solids.iter().filter_map(|s| s.bounding_box()).collect();
         let bound = |pick: fn(f64, f64) -> f64, corner: fn(&(Vec3, Vec3)) -> Vec3| {
             boxes.iter().map(corner).reduce(|a, b| Vec3::new(pick(a.x, b.x), pick(a.y, b.y), pick(a.z, b.z)))

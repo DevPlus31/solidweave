@@ -8,7 +8,7 @@
 
 use crate::formula::Formula;
 use crate::kernel::{Kernel, MiniBrep};
-use std::rc::Rc;
+use std::sync::Arc;
 use crate::nodes::NodeType;
 use crate::kernel::Solid;
 use crate::value::{Data, Kind, Value};
@@ -26,8 +26,10 @@ pub struct Wire {
     pub in_port: usize,
 }
 
+#[derive(Clone)]
 pub struct Node {
-    pub ty: Box<dyn NodeType>,
+    /// Shared only with the copies `trial` makes.
+    ty: Arc<dyn NodeType>,
     /// What the user or an AI calls this node ("board width"), if anything.
     label: Option<String>,
     /// Number inputs set by a formula, by port. Each output a formula reads
@@ -41,20 +43,21 @@ pub struct Node {
 
 impl Node {
     fn new(ty: Box<dyn NodeType>) -> Self {
-        Self { ty, label: None, formulas: BTreeMap::new(), outputs: Vec::new(), error: None, dirty: true }
+        Self { ty: ty.into(), label: None, formulas: BTreeMap::new(), outputs: Vec::new(), error: None, dirty: true }
     }
 }
-
-/// Every node's outputs and error, to put back after a trial change.
-pub(crate) type Results = Vec<Option<(Vec<Data>, Option<String>)>>;
 
 pub struct Graph {
     nodes: Vec<Option<Node>>, // None = removed (keeps ids stable)
     wires: Vec<Wire>,
     /// The one geometry backend every node in this graph uses.
-    kernel: Box<dyn Kernel>,
+    kernel: Arc<dyn Kernel>,
     /// How many node solves the last evaluate() performed (shows caching).
     pub last_solve_count: usize,
+}
+
+fn settings(ty: &mut Arc<dyn NodeType>) -> &mut dyn NodeType {
+    Arc::get_mut(ty).expect("trial copies are gone before an edit")
 }
 
 impl Default for Graph {
@@ -70,7 +73,7 @@ impl Graph {
     }
 
     pub fn with_kernel(kernel: impl Kernel + 'static) -> Self {
-        Self { nodes: Vec::new(), wires: Vec::new(), kernel: Box::new(kernel), last_solve_count: 0 }
+        Self { nodes: Vec::new(), wires: Vec::new(), kernel: Arc::new(kernel), last_solve_count: 0 }
     }
 
     pub fn kernel(&self) -> &dyn Kernel {
@@ -82,7 +85,7 @@ impl Graph {
     /// Swap the geometry backend. Every node recomputes on the next evaluate,
     /// since any of them may hold solids from the old kernel.
     pub fn set_kernel(&mut self, kernel: impl Kernel + 'static) {
-        self.kernel = Box::new(kernel);
+        self.kernel = Arc::new(kernel);
         for node in self.nodes.iter_mut().flatten() {
             node.dirty = true;
         }
@@ -194,7 +197,7 @@ impl Graph {
     /// Change a slider. Only it and nodes downstream of it will recompute.
     pub fn set_number(&mut self, id: NodeId, value: f64) -> Result<(), String> {
         let node = self.nodes.get_mut(id.0).and_then(Option::as_mut).ok_or("no such node")?;
-        if !node.ty.set_number(value) {
+        if !settings(&mut node.ty).set_number(value) {
             return Err(format!("{} has no settable value", node.ty.name()));
         }
         self.mark_dirty(id);
@@ -205,7 +208,7 @@ impl Graph {
     /// (a Slider's `value` or `range`). The node and its downstream recompute.
     pub fn set_state(&mut self, id: NodeId, key: &str, value: &str) -> Result<(), String> {
         let node = self.nodes.get_mut(id.0).and_then(Option::as_mut).ok_or_else(|| format!("no node n{}", id.0))?;
-        node.ty.set_state(key, value)?;
+        settings(&mut node.ty).set_state(key, value)?;
         self.mark_dirty(id);
         Ok(())
     }
@@ -310,19 +313,19 @@ impl Graph {
             .collect()
     }
 
-    /// What every node holds now. Solids are shared, not copied.
-    pub(crate) fn results(&self) -> Results {
-        self.nodes.iter().map(|n| n.as_ref().map(|n| (n.outputs.clone(), n.error.clone()))).collect()
-    }
-
-    /// Puts back results taken from this same graph, its nodes, inputs and
-    /// settings being again what they were: nothing needs recomputing.
-    pub(crate) fn restore(&mut self, results: &Results) {
-        for (node, saved) in self.nodes.iter_mut().zip(results) {
-            if let (Some(node), Some((outputs, error))) = (node, saved) {
-                (node.outputs, node.error, node.dirty) = (outputs.clone(), error.clone(), false);
-            }
+    /// A copy in which the slider `id` gives `value`, to see what would
+    /// happen; what depends on it is recomputed on `evaluate`. Everything
+    /// else is shared, solids included. The copy is for reading results: its
+    /// text still has the slider's own value, and it must be dropped before
+    /// any setting of this graph is changed.
+    pub(crate) fn trial(&self, id: NodeId, value: f64) -> Graph {
+        let (nodes, wires, kernel) = (self.nodes.clone(), self.wires.clone(), Arc::clone(&self.kernel));
+        let mut copy = Graph { nodes, wires, kernel, last_solve_count: 0 };
+        copy.mark_dirty(id);
+        if let Some(slider) = copy.nodes[id.0].as_mut() {
+            (slider.outputs, slider.error, slider.dirty) = (vec![vec![Value::Number(value)]], None, false);
         }
+        copy
     }
 
     /// A node's output list; empty for a node not evaluated yet, a removed
@@ -370,7 +373,7 @@ impl Graph {
 
     /// The graph's results: solids that no other solid-making node consumes.
     /// A boolean's inputs (the block and the cutter) are steps, not results.
-    pub fn result_solids(&self) -> Vec<(NodeId, Rc<dyn Solid>)> {
+    pub fn result_solids(&self) -> Vec<(NodeId, Arc<dyn Solid>)> {
         let makes_solids = |id: NodeId| self.node_type(id).is_some_and(|t| t.outputs().iter().any(|p| p.kind == Kind::Solid));
         let mut out = Vec::new();
         for id in self.node_ids() {
@@ -382,11 +385,11 @@ impl Graph {
     }
 
     /// Every solid on a node's outputs.
-    pub fn solids_of(&self, id: NodeId) -> Vec<Rc<dyn Solid>> {
+    pub fn solids_of(&self, id: NodeId) -> Vec<Arc<dyn Solid>> {
         let ports = self.node_type(id).map_or(0, |t| t.outputs().len());
         (0..ports)
             .flat_map(|p| self.output(id, p))
-            .filter_map(|v| if let Value::Solid(s) = v { Some(Rc::clone(s)) } else { None })
+            .filter_map(|v| if let Value::Solid(s) = v { Some(Arc::clone(s)) } else { None })
             .collect()
     }
 

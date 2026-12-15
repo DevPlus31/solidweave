@@ -6,12 +6,17 @@
 //! server, while an AI client works on it), the editor reloads it, as one
 //! undo step. If there are unsaved edits it only says so.
 //!
+//! Edits to an open file are saved as soon as the gesture that made them
+//! ends (File → Autosave turns this off), so an AI client working on the file
+//! sees them. Autosave never overwrites a change it has not read: it then
+//! leaves the choice to the user.
+//!
 //! Undo works on snapshots of the graph's text. While the pointer is held
 //! (dragging a slider, say) the graph may change every frame; that whole
 //! gesture records one undo step.
 
 use crate::ai::{self, Assistant, Entry, Next};
-use crate::document::{EXAMPLES, EXTENSION, History, Positions, Snapshot, graph_text, load_text, result_solids, save_text, stl, usda};
+use crate::document::{EXAMPLES, EXTENSION, History, Positions, PreviewChoices, Snapshot, graph_text, load_text, read_file, result_solids, save_text, stl, usda, usdc, write_file};
 use crate::editor::{GraphViewer, canvas_positions, snarl_from_graph};
 use crate::viewport::{self, Camera, Scene};
 use egui::{Button, Key, KeyboardShortcut, Modifiers};
@@ -31,7 +36,9 @@ enum Action {
     Open,
     Save,
     SaveAs,
+    ToggleAutosave,
     ExportUsda,
+    ExportUsdc,
     ExportStl,
     Undo,
     Redo,
@@ -54,8 +61,17 @@ pub struct CadApp {
     modified: bool,
     /// The file's modification time when last opened, saved or reloaded.
     file_stamp: Option<SystemTime>,
+    /// What the file held when last opened, saved or reloaded. If it holds
+    /// something else now, someone else changed it.
+    file_text: Option<String>,
+    /// Save edits to the open file as they are made.
+    autosave: bool,
     /// Graph nodes selected on the canvas.
     selected: Vec<NodeId>,
+    /// Nodes shown or hidden in the 3D preview by choice.
+    preview: PreviewChoices,
+    /// Bring the whole graph into view on the next frame.
+    fit_canvas: bool,
     /// A pointer gesture is changing the graph; it has recorded its undo step.
     gesture_open: bool,
     /// Why the last edit was refused.
@@ -95,7 +111,11 @@ impl CadApp {
             path: None,
             modified: false,
             file_stamp: None,
+            file_text: None,
+            autosave: true,
             selected: Vec::new(),
+            preview: PreviewChoices::new(),
+            fit_canvas: true,
             gesture_open: false,
             error: None,
             notice: None,
@@ -111,9 +131,12 @@ impl CadApp {
         app.refresh_scene();
         app.camera.fit(&app.scene);
         if let Some(path) = file {
-            let text = if path.exists() { std::fs::read_to_string(&path).map_err(|e| e.to_string()) } else { Ok(String::new()) };
-            match text.and_then(|t| load_text(&t)) {
-                Ok((graph, positions)) => app.load(graph, positions, Some(path)),
+            let opened = read_file(&path).and_then(|text| Ok((load_text(text.as_deref().unwrap_or(""))?, text)));
+            match opened {
+                Ok(((graph, positions), text)) => {
+                    app.load(graph, positions, Some(path));
+                    app.file_text = text;
+                }
                 Err(e) => app.notice = Some(format!("could not open {}: {e}", path.display())),
             }
         }
@@ -127,9 +150,12 @@ impl CadApp {
         self.graph.evaluate();
         self.path = path;
         self.file_stamp = self.path.as_deref().and_then(modified_time);
+        self.file_text = None;
         self.modified = false;
         self.history.clear();
         self.selected.clear();
+        self.preview.clear();
+        self.fit_canvas = true;
         self.error = None;
         self.refresh_scene();
         self.camera.fit(&self.scene);
@@ -155,7 +181,7 @@ impl CadApp {
     }
 
     fn refresh_scene(&mut self) {
-        self.scene = Scene::from_graph(&self.graph, &self.selected);
+        self.scene = Scene::from_graph(&self.graph, &self.selected, &self.preview);
     }
 
     /// True if there is nothing unsaved, or the user agrees to lose it.
@@ -173,8 +199,8 @@ impl CadApp {
         self.path.as_ref().and_then(|p| p.file_name()).map_or("untitled".into(), |n| n.to_string_lossy().into_owned())
     }
 
-    fn write(&mut self, path: PathBuf, contents: String, what: &str) -> bool {
-        match std::fs::write(&path, contents) {
+    fn write(&mut self, path: PathBuf, contents: impl AsRef<[u8]>, what: &str) -> bool {
+        match write_file(&path, contents) {
             Ok(()) => {
                 self.notice = Some(format!("{what} {}", path.display()));
                 true
@@ -183,6 +209,32 @@ impl CadApp {
                 self.notice = Some(format!("could not write {}: {e}", path.display()));
                 false
             }
+        }
+    }
+
+    /// Saves the document to `path`, which becomes the open file.
+    fn save_to(&mut self, path: PathBuf, what: &str) {
+        let text = save_text(&self.graph, &canvas_positions(&self.canvas));
+        if self.write(path.clone(), text.clone(), what) {
+            self.file_stamp = modified_time(&path);
+            self.file_text = Some(text);
+            self.path = Some(path);
+            self.modified = false;
+        }
+    }
+
+    /// Saves finished edits to the open file, unless something else has
+    /// changed it: the user then decides, by saving or reopening. Waits for
+    /// a pointer gesture or the assistant's turn to end.
+    fn autosave(&mut self) {
+        let Some(path) = self.path.clone() else { return };
+        if !self.autosave || !self.modified || self.gesture_open || self.pending.is_some() {
+            return;
+        }
+        match read_file(&path) {
+            Ok(Some(on_disk)) if Some(&on_disk) != self.file_text.as_ref() => self.notice = Some(changed_notice(&path)),
+            Ok(_) => self.save_to(path, "autosaved"),
+            Err(e) => self.notice = Some(e),
         }
     }
 
@@ -196,12 +248,13 @@ impl CadApp {
         }
         self.file_stamp = now;
         if self.modified {
-            self.notice = Some(format!("{} changed on disk; save to keep your version, or reopen it", path.display()));
+            self.notice = Some(changed_notice(&path));
             return;
         }
-        let loaded = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| load_text(&t));
+        let loaded = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| Ok((load_text(&t)?, t)));
         match loaded {
-            Ok((graph, positions)) => {
+            Ok(((graph, positions), text)) => {
+                self.file_text = Some(text);
                 let before = self.snapshot();
                 if graph_text(&graph) == before.text && positions == before.positions {
                     return;
@@ -315,9 +368,10 @@ impl CadApp {
             Action::New if self.may_discard() => self.load(Graph::new(), Positions::new(), None),
             Action::Open if self.may_discard() => {
                 let Some(path) = graph_files().pick_file() else { return };
-                match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| load_text(&t)) {
-                    Ok((graph, positions)) => {
+                match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| Ok((load_text(&t)?, t))) {
+                    Ok(((graph, positions), text)) => {
                         self.load(graph, positions, Some(path.clone()));
+                        self.file_text = Some(text);
                         self.notice = Some(format!("opened {}", path.display()));
                     }
                     Err(e) => self.notice = Some(format!("could not open {}: {e}", path.display())),
@@ -325,34 +379,26 @@ impl CadApp {
             }
             Action::Save if self.path.is_some() => {
                 let path = self.path.clone().unwrap();
-                let text = save_text(&self.graph, &canvas_positions(&self.canvas));
-                if self.write(path, text, "saved") {
-                    self.modified = false;
-                    self.file_stamp = self.path.as_deref().and_then(modified_time);
-                }
+                self.save_to(path, "saved");
             }
             Action::Save | Action::SaveAs => {
                 let Some(path) = graph_files().set_file_name(format!("part.{EXTENSION}")).save_file() else { return };
-                let text = save_text(&self.graph, &canvas_positions(&self.canvas));
-                if self.write(path.clone(), text, "saved") {
-                    self.file_stamp = modified_time(&path);
-                    self.path = Some(path);
-                    self.modified = false;
-                }
+                self.save_to(path, "saved");
             }
-            Action::ExportUsda | Action::ExportStl => {
+            Action::ExportUsda | Action::ExportUsdc | Action::ExportStl => {
                 let solids: Vec<_> = result_solids(&self.graph).into_iter().map(|(_, s)| s).collect();
                 if solids.is_empty() {
                     self.notice = Some("nothing to export: the graph makes no solids".into());
                     return;
                 }
-                let (kind, ext, text) = match action {
-                    Action::ExportUsda => ("OpenUSD BrepArray", "usda", usda(&solids)),
-                    _ => ("STL mesh", "stl", stl(&solids)),
+                let (kind, ext, contents) = match action {
+                    Action::ExportUsda => ("OpenUSD BrepArray", "usda", usda(&solids).into_bytes()),
+                    Action::ExportUsdc => ("Binary OpenUSD BrepArray", "usdc", usdc(&solids)),
+                    _ => ("STL mesh", "stl", stl(&solids).into_bytes()),
                 };
                 let dialog = rfd::FileDialog::new().add_filter(kind, &[ext]).set_file_name(format!("part.{ext}"));
                 if let Some(path) = dialog.save_file() {
-                    self.write(path, text, &format!("exported {} solids to", solids.len()));
+                    self.write(path, contents, &format!("exported {} solids to", solids.len()));
                 }
             }
             Action::Undo => {
@@ -371,7 +417,11 @@ impl CadApp {
                 let (graph, positions) = load_text(EXAMPLES[i].1).expect("examples are tested");
                 self.load(graph, positions, None);
             }
-            Action::FitView => self.camera.fit(&self.scene),
+            Action::FitView => {
+                self.camera.fit(&self.scene);
+                self.fit_canvas = true;
+            }
+            Action::ToggleAutosave => self.autosave = !self.autosave,
             Action::ToggleAssistant => self.show_assistant = !self.show_assistant,
             // A New, Open or Example the user chose not to discard work for.
             _ => {}
@@ -407,8 +457,10 @@ impl CadApp {
                 item(ui, "Open…", "Ctrl+O", true, Action::Open);
                 item(ui, "Save", "Ctrl+S", true, Action::Save);
                 item(ui, "Save As…", "Ctrl+Shift+S", true, Action::SaveAs);
+                item(ui, if self.autosave { "✔ Autosave" } else { "Autosave" }, "", true, Action::ToggleAutosave);
                 ui.separator();
                 item(ui, "Export OpenUSD (.usda)…", "", true, Action::ExportUsda);
+                item(ui, "Export binary OpenUSD (.usdc)…", "", true, Action::ExportUsdc);
                 item(ui, "Export STL mesh (.stl)…", "", true, Action::ExportStl);
                 ui.separator();
                 ui.menu_button("Examples", |ui| {
@@ -468,8 +520,11 @@ impl eframe::App for CadApp {
         egui::Panel::left("canvas").resizable(true).default_size(700.0).show(ui, |ui| {
             ui.label("Right-click empty space to add a node, a node to remove it. Drag between pins to wire. Click a node to highlight its solids.");
             let before = self.snapshot();
-            let mut viewer = GraphViewer { graph: &mut self.graph, message: &mut self.error };
+            let preview = self.preview.clone();
+            let fit = std::mem::take(&mut self.fit_canvas).then(|| ui.available_rect_before_wrap());
+            let mut viewer = GraphViewer { graph: &mut self.graph, message: &mut self.error, preview: &mut self.preview, fit };
             self.canvas.show(&mut viewer, &SnarlStyle::new(), "graph", ui);
+            scene_dirty |= self.preview != preview;
             // An edit changed the graph: one undo step per pointer gesture.
             if graph_text(&self.graph) != before.text {
                 if !self.gesture_open {
@@ -506,12 +561,21 @@ impl eframe::App for CadApp {
         if let Some(a) = action {
             self.run(a);
         }
+        self.autosave();
+        // The window's close button: ask before losing unsaved changes.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.may_discard() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         let title = format!("Solidweave — {}{}", self.file_name(), if self.modified { " *" } else { "" });
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
     }
+}
+
+fn changed_notice(path: &std::path::Path) -> String {
+    format!("{} changed on disk; save to keep your version, or reopen it", path.display())
 }
 
 fn modified_time(path: &std::path::Path) -> Option<SystemTime> {
@@ -521,6 +585,94 @@ fn modified_time(path: &std::path::Path) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BALL: &str = "n0 = Slider(value=2, range=0..5)\nn1 = Sphere(x=0, y=0, z=0, radius=n0.N)\n";
+
+    /// The editor with `BALL` open from a file of its own.
+    fn ball(name: &str) -> (CadApp, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("solidweave-app-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("part.swv");
+        std::fs::write(&path, BALL).unwrap();
+        (CadApp::new(Some(path.clone())), path)
+    }
+
+    /// What a slider drag does to the document.
+    fn set(app: &mut CadApp, value: f64) {
+        app.graph.set_number(NodeId(0), value).unwrap();
+        app.modified = true;
+    }
+
+    fn read(path: &PathBuf) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn nodes_can_be_shown_or_hidden_in_the_preview() {
+        let mut app = CadApp::new(None); // the machined block: n21 is the result, n12 the cutter
+        let whole = app.scene.triangles.len();
+        app.preview.insert(NodeId(12), true);
+        app.refresh_scene();
+        assert_eq!(app.scene.triangles.len(), whole + 12, "the cutter's box is drawn too");
+        app.preview.insert(NodeId(21), false);
+        app.refresh_scene();
+        assert_eq!(app.scene.triangles.len(), 12);
+        app.run(Action::Example(0));
+        assert_eq!(app.scene.triangles.len(), whole, "a new document starts with the defaults");
+    }
+
+    #[test]
+    fn finished_edits_are_autosaved_and_a_drag_waits() {
+        let (mut app, path) = ball("autosave");
+        app.autosave();
+        assert_eq!(read(&path), BALL, "opening a file does not rewrite it");
+        set(&mut app, 3.0);
+        app.gesture_open = true;
+        app.autosave();
+        assert_eq!(read(&path), BALL, "still dragging");
+        app.gesture_open = false;
+        app.autosave();
+        assert!(read(&path).contains("value=3,") && !app.modified);
+        // Its own save does not count as a change by someone else.
+        set(&mut app, 4.0);
+        app.autosave();
+        assert!(read(&path).contains("value=4,"));
+        app.run(Action::ToggleAutosave);
+        set(&mut app, 5.0);
+        app.autosave();
+        assert!(read(&path).contains("value=4,") && app.modified);
+    }
+
+    #[test]
+    fn autosave_never_overwrites_a_change_by_someone_else() {
+        let (mut app, path) = ball("autosave-conflict");
+        // An AI client saves while the user is dragging the slider.
+        let theirs = BALL.replace("range=0..5", "range=0..9");
+        std::fs::write(&path, &theirs).unwrap();
+        set(&mut app, 3.0);
+        app.autosave();
+        app.watch_file(&egui::Context::default()); // notices it, and warns
+        app.autosave();
+        assert_eq!(read(&path), theirs);
+        assert!(app.modified && app.notice.as_ref().unwrap().contains("changed on disk"), "{:?}", app.notice);
+        // The user keeps their version; autosave then carries on.
+        app.run(Action::Save);
+        assert!(read(&path).contains("value=3, range=0..5"));
+        set(&mut app, 4.0);
+        app.autosave();
+        assert!(read(&path).contains("value=4,"));
+    }
+
+    #[test]
+    fn edits_made_after_a_reload_are_autosaved() {
+        let (mut app, path) = ball("autosave-reload");
+        std::fs::write(&path, BALL.replace("range=0..5", "range=0..9")).unwrap();
+        app.file_stamp = None; // as if the time stamp had moved on
+        app.watch_file(&egui::Context::default());
+        set(&mut app, 8.0);
+        app.autosave();
+        assert!(read(&path).contains("value=8, range=0..9"), "{}", read(&path));
+    }
 
     #[test]
     fn the_assistant_panel_starts_hidden_and_view_toggles_it() {

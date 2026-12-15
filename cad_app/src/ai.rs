@@ -1,8 +1,9 @@
 //! The AI assistant: Claude edits the graph through node_graph's commands.
 //!
 //! The model is given the node catalog, the graph's text form and a set of
-//! tools that map one to one onto `node_graph::Command` (plus `write_graph`,
-//! which replaces the graph through `Graph::from_text`, and `check`). It
+//! tools that map one to one onto `node_graph::Command` (plus `patch`, several
+//! of them applied together or not at all; `write_graph`, which replaces the
+//! graph through `Graph::from_text`; and `check`). It
 //! never sees or edits geometry. When it says it is done, the graph is
 //! checked; if anything is wrong the report goes back to it to fix, a few
 //! times at most. That loop is `Assistant::receive`.
@@ -11,8 +12,10 @@
 //! code, so recorded replies can test it. `send` does the HTTP request, on
 //! a background thread in the app.
 
+use crate::document::graph_text;
 use node_graph::{Command, Graph, NodeId, catalog};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 /// Read from the environment, never stored.
 pub const KEY_VAR: &str = "ANTHROPIC_API_KEY";
@@ -164,6 +167,13 @@ pub fn run_tool(graph: &mut Graph, name: &str, input: &Value) -> (Entry, String)
         let report = graph.check();
         return (Entry::Check(report.to_string()), state(graph));
     }
+    if name == "inspect" {
+        let id = input.get("node").and_then(Value::as_str).ok_or_else(|| "inspect needs a string 'node'".to_string()).and_then(node_id);
+        return match id.and_then(|id| graph.inspect(id)) {
+            Ok(text) => (Entry::Check(text.clone()), text),
+            Err(e) => (Entry::Refused(e.clone()), e),
+        };
+    }
     if name == "write_graph" {
         let text = input["text"].as_str().unwrap_or("");
         return match Graph::from_text(text) {
@@ -175,10 +185,66 @@ pub fn run_tool(graph: &mut Graph, name: &str, input: &Value) -> (Entry, String)
             Err(e) => (Entry::Refused(e.clone()), e),
         };
     }
+    if name == "patch" {
+        return match patch(graph, input) {
+            Ok(done) => (Entry::Edit(done.clone()), format!("{done}\n\nCheck:\n{}", graph.check())),
+            Err(e) => (Entry::Refused(e.clone()), e),
+        };
+    }
     match command(name, input).and_then(|c| graph.apply(&c)) {
         Ok(msg) => (Entry::Edit(msg.clone()), msg),
         Err(e) => (Entry::Refused(e.clone()), e),
     }
+}
+
+/// Applies a list of commands together: if one is refused, the graph goes
+/// back to how it was. `add_node` may name its node with `as`, and later
+/// commands in the list use that name as a node id, since the real id is not
+/// known until the patch is applied.
+fn patch(graph: &mut Graph, input: &Value) -> Result<String, String> {
+    let ops = input.get("ops").and_then(Value::as_array).filter(|o| !o.is_empty()).ok_or("patch needs a non-empty list 'ops'")?;
+    let before = graph_text(graph);
+    let mut names = HashMap::new();
+    let mut done = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        match patch_op(graph, op, &mut names) {
+            Ok(msg) => done.push(msg),
+            Err(e) => {
+                *graph = Graph::from_text(&before).map_err(|e| format!("could not undo a refused patch: {e}"))?;
+                return Err(format!("op {} of {}: {e}. Nothing was changed.", i + 1, ops.len()));
+            }
+        }
+    }
+    Ok(done.join("\n"))
+}
+
+fn patch_op(graph: &mut Graph, op: &Value, names: &mut HashMap<String, NodeId>) -> Result<String, String> {
+    let kind = op.get("op").and_then(Value::as_str).ok_or("it needs a string 'op'")?;
+    let mut input = op.clone();
+    for key in ["node", "from", "to", "input"] {
+        let Some(text) = op.get(key).and_then(Value::as_str) else { continue };
+        let (node, port) = text.split_once('.').map_or((text, None), |(n, p)| (n, Some(p)));
+        if let Some(id) = names.get(node.trim()) {
+            input[key] = json!(port.map_or(format!("n{}", id.0), |p| format!("n{}.{p}", id.0)));
+        }
+    }
+    let name = match op.get("as") {
+        None | Some(Value::Null) => None,
+        Some(_) if kind != "add_node" => return Err("only add_node takes 'as'".into()),
+        Some(v) => {
+            let name = v.as_str().map(str::trim).filter(|n| !n.is_empty() && !n.contains('.') && node_id(n).is_err());
+            let name = name.ok_or_else(|| format!("'as' must be a name such as width, not a node id, got {v}"))?;
+            if names.contains_key(name) {
+                return Err(format!("the name '{name}' is already used in this patch"));
+            }
+            Some(name.to_string())
+        }
+    };
+    let msg = graph.apply(&command(kind, &input)?)?;
+    if let (Some(name), Some(id)) = (name, graph.node_ids().last()) {
+        names.insert(name, *id); // a new node always gets the highest id
+    }
+    Ok(msg)
 }
 
 /// The graph's text form and its check report, as the model reads them.
@@ -201,11 +267,15 @@ wired from another node's output (`n2.R`) or left at its default.
 sensible range with set_slider, and wire it in. Inputs left at their default show the default.
 - Lengths are in millimetres. Profiles lie on the XY plane; Extrude goes up along +Z.
 - Every port carries a list. Feeding a list (from Series) into an input makes one result per item.
-- Booleans (SolidUnion, SolidDifference, SolidIntersection) work on solids with planar faces only, and \
-must give one connected piece. Use Difference on profiles for round through-holes instead.
+- Booleans (SolidUnion, SolidDifference, SolidIntersection) work on flat and \
+curved faces at any angle: holes, counterbores, bosses, slots, ball pockets, slanted cuts, crossing pipes. \
+Extrude and Revolve build upright solids; turn them with Rotate and place them with MoveSolid. \
+Solids that only touch along a line or at a point cannot be joined: overlap them. A cut that goes right through \
+gives a solid in separate pieces; the check says so, as it is seldom what is wanted.
 
-Work like this: build the part with the tools (write_graph is quickest for a new part; the other tools \
-for changes), then call check and fix every problem it lists. Keep node ids stable when editing. When \
+Work like this: build the part with the tools (write_graph is quickest for a new part; patch for a \
+change that takes several edits; the other tools for a single edit), then call check and fix every problem it lists. \
+When a size or position is not what you meant, inspect the nodes that lead to it. Keep node ids stable when editing. When \
 the check is clean, reply with one or two sentences saying what you made and which sliders matter.
 
 Node types:
@@ -231,6 +301,29 @@ pub fn tools() -> Value {
             json!({ "text": { "type": "string", "description": "The graph's text form" } }),
             &["text"],
         ),
+        tool(
+            "patch",
+            "Apply several edits together: all of them, or none if one is refused. Returns the check report. \
+Each op has the fields of the tool it is named after. add_node can also name its node with 'as'; later ops \
+in the same patch use that name as the node id, e.g. {op: add_node, type: Slider, as: h}, {op: connect, from: h.N, to: n4.height}.",
+            json!({ "ops": { "type": "array", "minItems": 1, "items": {
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "enum": ["add_node", "remove_node", "connect", "disconnect", "set_slider"] },
+                    "type": { "type": "string", "description": "add_node: a node type from the catalog" },
+                    "as": { "type": "string", "description": "add_node: a name for the new node within this patch" },
+                    "node": node,
+                    "from": pin("connect: the output"),
+                    "to": pin("connect: the input"),
+                    "input": pin("disconnect: the input"),
+                    "value": { "type": "number" },
+                    "min": { "type": "number" },
+                    "max": { "type": "number" },
+                },
+                "required": ["op"],
+            } } }),
+            &["ops"],
+        ),
         tool("add_node", "Add a node. The reply gives its id and ports.", json!({ "type": { "type": "string", "description": "A node type from the catalog" } }), &["type"]),
         tool("remove_node", "Remove a node and its wires.", json!({ "node": node }), &["node"]),
         tool("connect", "Wire an output into an input, replacing any wire there.", json!({ "from": pin("The output"), "to": pin("The input") }), &["from", "to"]),
@@ -242,6 +335,7 @@ pub fn tools() -> Value {
             &["node", "value"],
         ),
         tool("check", "Evaluate the graph. Returns its text form, the solids it makes and every problem.", json!({}), &[]),
+        tool("inspect", "What one node makes, with sizes and positions: also steps that check does not list, such as a profile, a boolean's cutter or a list of numbers.", json!({ "node": node }), &["node"]),
     ])
 }
 
@@ -356,6 +450,50 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
     }
 
     #[test]
+    fn a_patch_builds_with_names_and_reports_the_check() {
+        let mut g = Graph::from_text(PLATE).unwrap();
+        let ops = json!({ "ops": [
+            { "op": "add_node", "type": "Slider", "as": "r" },
+            { "op": "set_slider", "node": "r", "value": 3 },
+            { "op": "add_node", "type": "Sphere", "as": "ball" },
+            { "op": "connect", "from": "r.N", "to": "ball.radius" },
+            { "op": "set_slider", "node": "n3", "value": 8 },
+        ] });
+        let (entry, text) = run_tool(&mut g, "patch", &ops);
+        assert!(matches!(entry, Entry::Edit(_)), "{entry:?}");
+        assert!(text.contains("wired n5.N into n6.radius") && text.contains("n4 Extrude: solid, volume 4800"), "{text}");
+        assert!(text.contains("Problems:\n  none"), "{text}");
+    }
+
+    #[test]
+    fn inspect_reads_one_node_and_is_not_an_edit() {
+        let mut g = Graph::from_text(PLATE).unwrap();
+        let (entry, text) = run_tool(&mut g, "inspect", &json!({ "node": "n2" }));
+        assert!(matches!(entry, Entry::Check(_)) && text.contains("4 corners, x 0 to 30, y 0 to 20"), "{text}");
+        assert!(matches!(run_tool(&mut g, "inspect", &json!({})).0, Entry::Refused(_)));
+    }
+
+    #[test]
+    fn a_refused_patch_changes_nothing() {
+        let add = json!({ "op": "add_node", "type": "Slider", "as": "h" });
+        let cases = [
+            (json!([add, { "op": "remove_node", "node": "n4" }, { "op": "connect", "from": "h.N", "to": "n4.height" }]), "op 3 of 3: there is no node n4"),
+            (json!([add, add]), "op 2 of 2: the name 'h' is already used"),
+            (json!([{ "op": "add_node", "type": "Slider", "as": "n3" }]), "op 1 of 1: 'as' must be a name"),
+            (json!([{ "op": "remove_node", "node": "n3", "as": "x" }]), "op 1 of 1: only add_node takes 'as'"),
+            (json!([{ "op": "write_graph", "text": "" }]), "op 1 of 1: there is no tool 'write_graph'"),
+            (json!([]), "patch needs a non-empty list"),
+        ];
+        for (ops, expected) in cases {
+            let mut g = Graph::from_text(PLATE).unwrap();
+            let before = g.to_text();
+            let (entry, text) = run_tool(&mut g, "patch", &json!({ "ops": ops }));
+            assert!(matches!(entry, Entry::Refused(_)) && text.starts_with(expected), "{text}");
+            assert_eq!(g.to_text(), before);
+        }
+    }
+
+    #[test]
     fn first_request_carries_the_catalog_tools_and_graph() {
         let mut g = Graph::from_text(PLATE).unwrap();
         let next = Assistant::new("test-model").start("make it 8 thick", &mut g);
@@ -363,7 +501,7 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
         assert_eq!(body["model"], "test-model");
         assert!(body["system"].as_str().unwrap().contains("Extrude(profile: Profile, height: Number = 1) -> S: Solid"));
         let tools: Vec<&str> = body["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(tools, ["write_graph", "add_node", "remove_node", "connect", "disconnect", "set_slider", "check"]);
+        assert_eq!(tools, ["write_graph", "patch", "add_node", "remove_node", "connect", "disconnect", "set_slider", "check", "inspect"]);
         let prompt = last_message(&next)["content"].as_str().unwrap();
         assert!(prompt.starts_with("make it 8 thick\n\nCurrent graph:\nn0 = Slider"), "{prompt}");
         assert!(prompt.contains("n4 Extrude: solid, volume 3000"), "{prompt}");

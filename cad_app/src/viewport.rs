@@ -5,7 +5,7 @@
 //! painter's algorithm), which can draw a long thin triangle over a nearer
 //! face.
 
-use crate::document::result_solids;
+use crate::document::{PreviewChoices, is_previewed};
 use eframe::egui_wgpu::{self, wgpu};
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, Ui};
 use mini_brep::Vec3;
@@ -20,14 +20,14 @@ pub struct Scene {
 }
 
 impl Scene {
-    /// The graph's results (solids no other geometry node consumes), plus
-    /// the solids of `selected` nodes, highlighted even when they are only
-    /// steps, like a boolean's cutter.
-    pub fn from_graph(graph: &Graph, selected: &[NodeId]) -> Self {
+    /// The graph's results (solids no other geometry node consumes) unless
+    /// `choices` says otherwise, plus the solids of `selected` nodes,
+    /// highlighted even when they are only steps, like a boolean's cutter.
+    pub fn from_graph(graph: &Graph, selected: &[NodeId], choices: &PreviewChoices) -> Self {
         let mut scene = Scene::default();
-        for (id, s) in result_solids(graph) {
-            if !selected.contains(&id) {
-                scene.triangles.extend(s.tessellate());
+        for id in graph.node_ids() {
+            if !selected.contains(&id) && is_previewed(graph, id, choices) {
+                scene.triangles.extend(graph.solids_of(id).iter().flat_map(|s| s.tessellate()));
             }
         }
         for &id in selected {
@@ -405,7 +405,7 @@ mod tests {
     fn starter_scene() -> Scene {
         let mut g = starter_graph();
         g.evaluate();
-        Scene::from_graph(&g, &[])
+        Scene::from_graph(&g, &[], &PreviewChoices::new())
     }
 
     #[test]

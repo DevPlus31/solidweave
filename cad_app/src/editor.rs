@@ -4,10 +4,11 @@
 //! the canvas only mirrors it, so an edit the graph rejects (a type mismatch,
 //! a cycle) never appears on screen.
 
-use egui::{Color32, Pos2, Ui};
+use egui::emath::TSTransform;
+use egui::{Color32, Pos2, Rect, Ui, Vec2};
 use egui_snarl::ui::{PinInfo, SnarlPin, SnarlViewer};
 use egui_snarl::{InPin, InPinId, OutPin, OutPinId, Snarl};
-use crate::document::Positions;
+use crate::document::{Positions, PreviewChoices, is_previewed};
 use node_graph::{Graph, Kind, NODE_NAMES, NodeId, create};
 use std::collections::HashMap;
 
@@ -73,16 +74,44 @@ pub fn canvas_positions(snarl: &Snarl<NodeId>) -> Positions {
     snarl.nodes_pos_ids().map(|(_, pos, &id)| (id, [pos.x, pos.y])).collect()
 }
 
+/// The canvas transform that shows every node inside `view`. Canvas positions
+/// are top-left corners, so allow for a typical node's size.
+fn fit_transform(positions: &Positions, view: Rect) -> Option<TSTransform> {
+    const NODE: Vec2 = Vec2::new(210.0, 120.0);
+    const MARGIN: f32 = 20.0;
+    let corners = positions.values().map(|&[x, y]| Pos2::new(x, y)).flat_map(|p| [p, p + NODE]);
+    let nodes = corners.fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(p, p))).expand(MARGIN);
+    if positions.is_empty() || !view.is_positive() {
+        return None;
+    }
+    let scale = (view.size() / nodes.size()).min_elem().clamp(0.2, 1.0);
+    Some(TSTransform::new(view.center().to_vec2() - nodes.center().to_vec2() * scale, scale))
+}
+
 /// Adapts a `Graph` to egui-snarl. Canvas nodes carry their graph `NodeId`.
 pub struct GraphViewer<'a> {
     pub graph: &'a mut Graph,
     /// Why the last edit was rejected, for the status bar.
     pub message: &'a mut Option<String>,
+    pub preview: &'a mut PreviewChoices,
+    /// Set to the canvas area to bring every node into view this frame.
+    pub fit: Option<Rect>,
 }
 
 impl SnarlViewer<NodeId> for GraphViewer<'_> {
     fn title(&mut self, node: &NodeId) -> String {
-        self.graph.node_type(*node).map_or("?", |t| t.name()).to_string()
+        let name = self.graph.node_type(*node).map_or("?", |t| t.name());
+        match self.preview.get(node) {
+            Some(true) => format!("{name} (shown)"),
+            Some(false) => format!("{name} (hidden)"),
+            None => name.to_string(),
+        }
+    }
+
+    fn current_transform(&mut self, to_global: &mut TSTransform, snarl: &mut Snarl<NodeId>) {
+        if let Some(t) = self.fit.take().and_then(|view| fit_transform(&canvas_positions(snarl), view)) {
+            *to_global = t;
+        }
     }
 
     fn inputs(&mut self, node: &NodeId) -> usize {
@@ -197,8 +226,17 @@ impl SnarlViewer<NodeId> for GraphViewer<'_> {
     }
 
     fn show_node_menu(&mut self, node: egui_snarl::NodeId, _: &[InPin], _: &[OutPin], ui: &mut Ui, snarl: &mut Snarl<NodeId>) {
+        let id = snarl[node];
+        if self.graph.node_type(id).is_some_and(|t| t.outputs().iter().any(|p| p.kind == Kind::Solid)) {
+            let shown = is_previewed(self.graph, id, self.preview);
+            if ui.button(if shown { "Hide in 3D preview" } else { "Show in 3D preview" }).clicked() {
+                self.preview.insert(id, !shown);
+                ui.close();
+            }
+        }
         if ui.button("Remove").clicked() {
-            let _ = self.graph.remove_node(snarl[node]);
+            self.preview.remove(&id);
+            let _ = self.graph.remove_node(id);
             snarl.remove_node(node);
             ui.close();
         }
@@ -253,6 +291,22 @@ mod tests {
     }
 
     #[test]
+    fn fitting_brings_every_node_into_view() {
+        let g = starter_graph();
+        let positions = canvas_positions(&snarl_from_graph(&g, &Default::default()));
+        let view = Rect::from_min_size(Pos2::new(10.0, 60.0), Vec2::new(700.0, 500.0));
+        let t = fit_transform(&positions, view).unwrap();
+        for &[x, y] in positions.values() {
+            assert!(view.contains(t * Pos2::new(x, y)), "({x}, {y}) lands at {:?}", t * Pos2::new(x, y));
+        }
+        // A single node is centred at its normal size, not blown up.
+        let one = Positions::from([(NodeId(0), [5000.0, 5000.0])]);
+        let t = fit_transform(&one, view).unwrap();
+        assert!(t.scaling == 1.0 && view.contains(t * Pos2::new(5000.0, 5000.0)));
+        assert!(fit_transform(&Positions::new(), view).is_none());
+    }
+
+    #[test]
     fn rejected_edits_never_reach_the_canvas() {
         let mut g = starter_graph();
         g.evaluate();
@@ -263,7 +317,7 @@ mod tests {
         // Rectangle's profile output into Volume's solid input: a type mismatch.
         let from = snarl.out_pin(OutPinId { node: canvas_node(&snarl, plate), output: 0 });
         let to = snarl.in_pin(InPinId { node: canvas_node(&snarl, volume), input: 0 });
-        GraphViewer { graph: &mut g, message: &mut message }.connect(&from, &to, &mut snarl);
+        GraphViewer { graph: &mut g, message: &mut message, preview: &mut PreviewChoices::new(), fit: None }.connect(&from, &to, &mut snarl);
         assert!(message.as_deref().unwrap().contains("type mismatch"), "{message:?}");
         assert_eq!((g.wires().len(), snarl.wires().count()), (wires_before, canvas_before));
     }
@@ -280,7 +334,7 @@ mod tests {
         let from = snarl.out_pin(OutPinId { node: counted, output: 0 });
         let to = snarl.in_pin(InPinId { node: series, input: 2 });
         let before = g.wires().len();
-        GraphViewer { graph: &mut g, message: &mut message }.connect(&from, &to, &mut snarl);
+        GraphViewer { graph: &mut g, message: &mut message, preview: &mut PreviewChoices::new(), fit: None }.connect(&from, &to, &mut snarl);
         assert_eq!(message, None);
         assert_eq!(g.wires().len(), before, "the old wire was replaced, not added to");
         assert_eq!(snarl.wires().count(), g.wires().len());

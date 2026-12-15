@@ -11,28 +11,65 @@
 //! showing that file reloads it, so a person can watch and adjust the part
 //! while the AI works. Edits the person saves in the editor are read back
 //! before the next tool call. Run it as `solidweave-mcp`; see `.mcp.json`.
+//!
+//! So that neither overwrites the other, every edit has a base: the revision
+//! (see `revision`) the client gives as `base_revision`, or else the last one
+//! it was shown. If the graph has moved on since, the edit is refused with
+//! what changed. The file is compared again just before it is replaced. A
+//! retry that repeats its `idempotency_key` gets the first reply back instead
+//! of being applied twice.
+//!
+//! Calls are handled one at a time in the order they arrive, so there are no
+//! locks; and nothing is cached beyond the graph's own incremental
+//! evaluation, since a full check of the examples takes milliseconds.
 
 use crate::ai::{self, Entry};
-use crate::document::{Positions, load_text, result_solids, save_text, stl, usda};
+use crate::document::{Positions, load_text, read_file, result_solids, save_text, stl, usda, usdc, write_file};
+use crate::revision::Revisions;
 use node_graph::Graph;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::time::SystemTime;
 
 /// The protocol version used when the client does not ask for one.
 const PROTOCOL_VERSION: &str = "2025-06-18";
+/// How many edits made with an idempotency key are remembered.
+const REMEMBERED_EDITS: usize = 64;
+/// The tools that read the graph, and take an optional `revision`.
+const READS: [&str; 3] = ["get_graph", "check", "inspect"];
+
+struct OpenFile {
+    path: PathBuf,
+    /// What the file held when last read or written.
+    contents: String,
+}
+
+/// An edit that was made with an idempotency key.
+struct AppliedEdit {
+    key: String,
+    /// The file, tool and arguments, to catch a key used for something else.
+    request: String,
+    reply: String,
+}
 
 pub struct Server {
     graph: Graph,
     positions: Positions,
-    /// The open file, and its modification time when last read or written.
-    file: Option<(PathBuf, Option<SystemTime>)>,
+    file: Option<OpenFile>,
+    revisions: Revisions,
+    /// The revision the client was last shown: the base of an edit that
+    /// does not name one.
+    shown: String,
+    applied: VecDeque<AppliedEdit>,
 }
 
 impl Default for Server {
     fn default() -> Self {
-        Self { graph: Graph::new(), positions: Positions::new(), file: None }
+        let graph = Graph::new();
+        let mut revisions = Revisions::default();
+        let shown = revisions.record(&graph);
+        Self { graph, positions: Positions::new(), file: None, revisions, shown, applied: VecDeque::new() }
     }
 }
 
@@ -66,55 +103,119 @@ impl Server {
 
     /// Runs one tool. Returns (success, text for the client).
     fn call(&mut self, name: &str, args: &Value) -> (bool, String) {
-        let path_arg = || args.get("path").and_then(Value::as_str).map(PathBuf::from).ok_or_else(|| format!("{name} needs a string 'path'"));
-        match name {
-            "open" => match path_arg().and_then(|p| self.open(p)) {
-                Ok(text) => (true, text),
-                Err(e) => (false, e),
-            },
-            "guide" => (true, instructions()),
-            "export" => match path_arg().and_then(|p| self.export(p)) {
-                Ok(text) => (true, text),
-                Err(e) => (false, e),
-            },
-            _ => {
-                if let Err(e) = self.reload_if_changed() {
-                    return (false, e);
-                }
-                if name == "get_graph" {
-                    return (true, self.describe());
-                }
-                let (entry, mut text) = ai::run_tool(&mut self.graph, name, args);
-                match entry {
-                    Entry::Refused(_) => return (false, text),
-                    Entry::Edit(_) => {
-                        if name == "write_graph" {
-                            self.positions.clear(); // new nodes; the editor lays them out
-                        }
-                        match self.save() {
-                            Ok(Some(path)) => text.push_str(&format!(" (saved to {})", path.display())),
-                            Ok(None) => text.push_str(" (in memory only: call open to work on a file the editor can show)"),
-                            Err(e) => return (false, format!("{text}, but saving failed: {e}")),
-                        }
-                    }
-                    _ => {}
-                }
-                (true, text)
+        let path = || string(args, "path")?.map(PathBuf::from).ok_or_else(|| format!("{name} needs a string 'path'"));
+        let result = match name {
+            "open" => path().and_then(|p| self.open(p)),
+            "guide" => Ok(instructions()),
+            "export" => path().and_then(|p| self.export(p)),
+            _ if READS.contains(&name) => self.read(name, args),
+            _ => self.edit(name, args),
+        };
+        match result {
+            Ok(text) => (true, text),
+            Err(text) => (false, text),
+        }
+    }
+
+    /// The graph and its check report, or one node, now or at an earlier
+    /// revision.
+    fn read(&mut self, name: &str, args: &Value) -> Result<String, String> {
+        self.reload_if_changed()?;
+        let head = self.revisions.record(&self.graph);
+        let mut old = None;
+        let mut label = format!("revision: {head}");
+        if let Some(r) = string(args, "revision")?.filter(|r| *r != head) {
+            let text = self.revisions.text(r).ok_or_else(|| format!("revision {r} is not remembered; the current one is {head}"))?;
+            old = Some(Graph::from_text(text)?);
+            label = format!("revision: {r} (an earlier one; the current one is {head})");
+        }
+        if name == "inspect" {
+            // One node is not the whole graph, so this does not count as
+            // having shown the client the current revision.
+            return match ai::run_tool(old.as_mut().unwrap_or(&mut self.graph), name, args) {
+                (Entry::Refused(_), e) => Err(e),
+                (_, text) => Ok(format!("{label}\n{text}")),
+            };
+        }
+        Ok(match &mut old {
+            Some(g) => format!("{label}\n{}", ai::state(g)),
+            None => self.describe(),
+        })
+    }
+
+    /// Makes one edit, unless the graph is no longer what the client based
+    /// it on. A refused edit changes neither the graph nor the file.
+    fn edit(&mut self, name: &str, args: &Value) -> Result<String, String> {
+        let key = string(args, "idempotency_key")?;
+        let path = self.file.as_ref().map(|f| f.path.to_string_lossy());
+        let request = json!([path, name, args]).to_string();
+        // Before the revision check: a retry's base is always out of date.
+        if let Some(done) = self.applied.iter().find(|a| Some(a.key.as_str()) == key) {
+            return if done.request == request {
+                Ok(format!("(already applied; this is the first reply again)\n{}", done.reply))
+            } else {
+                Err(format!("idempotency_key '{}' was already used for a different edit; use a new one", done.key))
+            };
+        }
+        self.reload_if_changed()?;
+        let head = self.revisions.record(&self.graph);
+        let base = string(args, "base_revision")?.unwrap_or(&self.shown).to_string();
+        if base != head {
+            return Err(self.conflict(&base, &head));
+        }
+        let positions = self.positions.clone();
+        let (entry, text) = ai::run_tool(&mut self.graph, name, args);
+        if matches!(entry, Entry::Refused(_)) {
+            return Err(text);
+        }
+        if name == "write_graph" {
+            self.positions.clear(); // new nodes; the editor lays them out
+        }
+        let saved = match self.save() {
+            Ok(Some(path)) => format!("saved to {}", path.display()),
+            Ok(None) => "in memory only: call open to work on a file the editor can show".into(),
+            Err(e) => {
+                self.graph = Graph::from_text(self.revisions.text(&head).expect("recorded above"))?;
+                self.positions = positions;
+                return Err(format!("the edit was not made: {e}"));
+            }
+        };
+        self.shown = self.revisions.record(&self.graph);
+        let reply = format!("{text}\nrevision: {} ({saved})", self.shown);
+        if let Some(key) = key {
+            self.applied.push_back(AppliedEdit { key: key.into(), request, reply: reply.clone() });
+            if self.applied.len() > REMEMBERED_EDITS {
+                self.applied.pop_front();
             }
         }
+        Ok(reply)
+    }
+
+    /// Says what changed since `base`. The client has then been shown `head`.
+    fn conflict(&mut self, base: &str, head: &str) -> String {
+        self.shown = head.to_string();
+        let what = match self.revisions.diff(base, head) {
+            Some(changes) => format!("What changed since {base}:\n{changes}"),
+            None => format!("Revision {base} is not remembered, so here is the whole graph:\n{}", self.revisions.text(head).unwrap_or("")),
+        };
+        format!(
+            "CONFLICT_STALE_REVISION: the graph is not at the revision this edit is based on, so the edit was not \
+made.\nrevision: {head}\n{what}\nKeep those changes: adapt the edit to them if needed, then send it again with base_revision {head}."
+        )
     }
 
     /// Opens a graph file, or starts an empty one there if it does not exist.
     fn open(&mut self, path: PathBuf) -> Result<String, String> {
-        if path.exists() {
-            let text = std::fs::read_to_string(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-            (self.graph, self.positions) = load_text(&text).map_err(|e| format!("could not open {}: {e}", path.display()))?;
-            self.file = Some((path.clone(), modified(&path)));
-        } else {
-            (self.graph, self.positions) = (Graph::new(), Positions::new());
-            self.file = Some((path.clone(), None));
-            self.save()?;
-        }
+        let contents = match read_file(&path)? {
+            Some(text) => text,
+            None => {
+                let text = save_text(&Graph::new(), &Positions::new());
+                write_file(&path, &text).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+                text
+            }
+        };
+        (self.graph, self.positions) = load_text(&contents).map_err(|e| format!("could not open {}: {e}", path.display()))?;
+        self.file = Some(OpenFile { path, contents });
         Ok(self.describe())
     }
 
@@ -125,49 +226,70 @@ impl Server {
         if solids.is_empty() {
             return Err("nothing to export: the graph makes no solids".into());
         }
-        let text = match path.extension().and_then(|e| e.to_str()) {
-            Some("usda") => usda(&solids),
-            Some("stl") => stl(&solids),
-            _ => return Err("export to a .usda or .stl path".into()),
+        let contents = match path.extension().and_then(|e| e.to_str()) {
+            Some("usda") => usda(&solids).into_bytes(),
+            Some("usdc") => usdc(&solids),
+            Some("stl") => stl(&solids).into_bytes(),
+            _ => return Err("export to a .usda, .usdc or .stl path".into()),
         };
-        std::fs::write(&path, text).map_err(|e| format!("could not write {}: {e}", path.display()))?;
-        Ok(format!("exported {} solids to {}", solids.len(), path.display()))
+        write_file(&path, contents).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        let revision = self.revisions.record(&self.graph);
+        Ok(format!("exported {} solids to {}\nrevision: {revision}", solids.len(), path.display()))
     }
 
-    /// Writes the graph to the open file, if any.
+    /// Writes the graph to the open file, if any, unless someone else has
+    /// changed the file since it was last read. (Only a save landing between
+    /// this check and the write right after it can still be lost.)
     fn save(&mut self) -> Result<Option<PathBuf>, String> {
-        let Some((path, stamp)) = &mut self.file else { return Ok(None) };
-        std::fs::write(&*path, save_text(&self.graph, &self.positions)).map_err(|e| format!("could not write {}: {e}", path.display()))?;
-        *stamp = modified(path);
-        Ok(Some(path.clone()))
+        let Some(file) = &mut self.file else { return Ok(None) };
+        if read_file(&file.path)?.is_some_and(|on_disk| on_disk != file.contents) {
+            return Err(format!("{} changed on disk during the edit; send it again", file.path.display()));
+        }
+        let text = save_text(&self.graph, &self.positions);
+        write_file(&file.path, &text).map_err(|e| format!("could not write {}: {e}", file.path.display()))?;
+        file.contents = text;
+        Ok(Some(file.path.clone()))
     }
 
     /// Picks up edits saved to the open file by someone else (the editor).
+    /// Compares contents, not time stamps, which can miss quick changes.
     fn reload_if_changed(&mut self) -> Result<(), String> {
-        let Some((path, stamp)) = &self.file else { return Ok(()) };
-        let now = modified(path);
-        if now.is_none() || now == *stamp {
-            return Ok(());
+        let Some(file) = &mut self.file else { return Ok(()) };
+        let Some(text) = read_file(&file.path)?.filter(|t| *t != file.contents) else { return Ok(()) };
+        let (graph, positions) = load_text(&text).map_err(|e| format!("could not read the changes to {}: {e}", file.path.display()))?;
+        file.contents = text;
+        self.positions = positions;
+        // If only the layout moved, keep the graph and what it has evaluated.
+        if self.revisions.record(&graph) != self.revisions.record(&self.graph) {
+            self.graph = graph;
         }
-        let path = path.clone();
-        self.open(path).map(|_| ())
+        Ok(())
     }
 
     fn describe(&mut self) -> String {
-        let file = self.file.as_ref().map_or("no file open".to_string(), |(p, _)| format!("file: {}", p.display()));
-        format!("{file}\n{}", ai::state(&mut self.graph))
+        let file = self.file.as_ref().map_or("no file open".to_string(), |f| format!("file: {}", f.path.display()));
+        self.shown = self.revisions.record(&self.graph);
+        format!("{file}\nrevision: {}\n{}", self.shown, ai::state(&mut self.graph))
     }
 }
 
-fn modified(path: &PathBuf) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+/// An optional string argument. Any other type is an error, so a mistyped
+/// revision is not taken for a missing one.
+fn string<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_str().map(Some).ok_or_else(|| format!("'{key}' must be a string, got {v}")),
+    }
 }
 
 fn instructions() -> String {
     format!(
         "Solidweave tools. Call `open` with a .swv path first: every edit is saved there, and the Solidweave \
 editor (`cargo run -p cad_app`, File → Open) shows that file and reloads it on every change, so the user \
-can watch. `export` writes the result as OpenUSD BrepArray (.usda) or STL.\n\n{}",
+can watch. `export` writes the result as OpenUSD BrepArray (.usda, or binary .usdc) or STL.\n\n\
+The user may edit the part while you work. Replies give the graph's `revision`; pass the one an edit is based \
+on as `base_revision` (by default, the last one you were shown). If the user saved a change since, the edit is \
+refused with CONFLICT_STALE_REVISION and what changed: keep their change and send your edit again, adapted.\n\n{}",
         ai::system_prompt()
     )
 }
@@ -175,17 +297,28 @@ can watch. `export` writes the result as OpenUSD BrepArray (.usda) or STL.\n\n{}
 /// The assistant's tools in MCP's spelling, plus the file tools.
 fn tools() -> Vec<Value> {
     let path = |what: &str| json!({ "type": "object", "properties": { "path": { "type": "string", "description": what } }, "required": ["path"] });
+    let revision = json!({ "type": "string", "description": "Read an earlier revision from this session instead of the current graph" });
     let mut tools: Vec<Value> = ai::tools()
         .as_array()
         .expect("a list")
         .iter()
-        .map(|t| json!({ "name": t["name"], "description": t["description"], "inputSchema": t["input_schema"] }))
+        .map(|t| {
+            let mut schema = t["input_schema"].clone();
+            let properties = &mut schema["properties"];
+            if t["name"].as_str().is_some_and(|n| READS.contains(&n)) {
+                properties["revision"] = revision.clone();
+            } else {
+                properties["base_revision"] = json!({ "type": "string", "description": "The revision this edit is based on; refused if the graph has changed since. Default: the last one you were shown" });
+                properties["idempotency_key"] = json!({ "type": "string", "description": "Any unique string. Retrying the same call with the same key cannot apply it twice" });
+            }
+            json!({ "name": t["name"], "description": t["description"], "inputSchema": schema })
+        })
         .collect();
     tools.extend([
         json!({ "name": "open", "description": "Open a Solidweave graph file (.swv), or start an empty one at that path. Later edits are saved to it.", "inputSchema": path("Path of the .swv file") }),
-        json!({ "name": "get_graph", "description": "The graph's text form and its check report.", "inputSchema": { "type": "object", "properties": {} } }),
+        json!({ "name": "get_graph", "description": "The graph's text form, revision and check report.", "inputSchema": { "type": "object", "properties": { "revision": revision } } }),
         json!({ "name": "guide", "description": "How Solidweave graphs work, and every node type with its ports.", "inputSchema": { "type": "object", "properties": {} } }),
-        json!({ "name": "export", "description": "Write the graph's result solids to a .usda (OpenUSD BrepArray) or .stl file.", "inputSchema": path("Path ending in .usda or .stl") }),
+        json!({ "name": "export", "description": "Write the graph's result solids to a .usda or binary .usdc (OpenUSD BrepArray) or .stl file.", "inputSchema": path("Path ending in .usda, .usdc or .stl") }),
     ]);
     tools
 }
@@ -238,7 +371,7 @@ mod tests {
         assert_eq!(s.handle(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })), None);
         let list = s.handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["write_graph", "add_node", "remove_node", "connect", "disconnect", "set_slider", "check", "open", "get_graph", "guide", "export"]);
+        assert_eq!(names, ["write_graph", "patch", "add_node", "remove_node", "connect", "disconnect", "set_slider", "check", "inspect", "open", "get_graph", "guide", "export"]);
         assert!(list["result"]["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["type"] == "object"));
         let unknown = s.handle(&json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" })).unwrap();
         assert_eq!(unknown["error"]["code"], -32601);
@@ -264,6 +397,11 @@ mod tests {
         assert!(ok, "{text}");
         let breps = usd_brep::BrepArray::read_all(&std::fs::read_to_string(&usda_path).unwrap()).unwrap();
         assert!(usd_brep::validate(&breps[0]).is_empty());
+        let usdc_path = path.with_extension("usdc");
+        let (ok, text) = call(&mut s, "export", json!({ "path": usdc_path }));
+        assert!(ok, "{text}");
+        let breps = usd_brep::BrepArray::read_bytes(&std::fs::read(&usdc_path).unwrap()).unwrap();
+        assert!(usd_brep::validate(&breps[0]).is_empty());
     }
 
     #[test]
@@ -272,12 +410,140 @@ mod tests {
         let mut s = Server::default();
         call(&mut s, "open", json!({ "path": path }));
         call(&mut s, "write_graph", json!({ "text": "n0 = Slider(value=2, range=0..5)\nn1 = Sphere(radius=n0.N)" }));
-        // The user drags the slider in the editor and saves. Wait so the
-        // file's time stamp moves on even on coarse file systems.
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // The user drags the slider in the editor and saves.
         std::fs::write(&path, "n0 = Slider(value=3, range=0..5)\nn1 = Sphere(radius=n0.N)\n").unwrap();
         let (_, text) = call(&mut s, "get_graph", json!({}));
         assert!(text.contains("n0 = Slider(value=3, range=0..5)"), "{text}");
+    }
+
+    const BALL: &str = "n0 = Slider(value=2, range=0..5)\nn1 = Sphere(x=0, y=0, z=0, radius=n0.N)\n";
+
+    /// A server with `BALL` open and shown to the client, and its revision.
+    fn ball(name: &str) -> (Server, PathBuf, String) {
+        let path = temp_file(name);
+        std::fs::write(&path, BALL).unwrap();
+        let mut s = Server::default();
+        let (ok, text) = call(&mut s, "open", json!({ "path": path }));
+        assert!(ok, "{text}");
+        let revision = revision_in(&text);
+        (s, path, revision)
+    }
+
+    fn revision_in(text: &str) -> String {
+        text.split("revision: ").nth(1).unwrap().split_whitespace().next().unwrap().to_string()
+    }
+
+    #[test]
+    fn an_edit_based_on_a_stale_graph_is_refused_with_what_changed() {
+        let (mut s, path, base) = ball("conflict");
+        let edited = BALL.replace("value=2", "value=3");
+        std::fs::write(&path, &edited).unwrap();
+        // Replacing the graph would lose the user's change, even when the
+        // client does not say what it is based on.
+        let (ok, text) = call(&mut s, "write_graph", json!({ "text": "n0 = Rectangle()" }));
+        assert!(!ok && text.starts_with("CONFLICT_STALE_REVISION"), "{text}");
+        assert!(text.contains("changed n0 = Slider(value=2, range=0..5)\n       to n0 = Slider(value=3, range=0..5)"), "{text}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        // Naming the old revision is still refused; the new one works.
+        let set = |base: &str| json!({ "node": "n0", "value": 4, "base_revision": base });
+        assert!(!call(&mut s, "set_slider", set(&base)).0);
+        let (ok, reply) = call(&mut s, "set_slider", set(&revision_in(&text)));
+        assert!(ok, "{reply}");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("value=4"));
+    }
+
+    #[test]
+    fn moving_nodes_on_the_canvas_is_no_conflict_and_is_kept() {
+        let (mut s, path, base) = ball("layout");
+        std::fs::write(&path, BALL.replace("range=0..5)", "range=0..5)  # @ 70,80")).unwrap();
+        let (ok, text) = call(&mut s, "set_slider", json!({ "node": "n0", "value": 4, "base_revision": base }));
+        assert!(ok, "{text}");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("n0 = Slider(value=4, range=0..5)  # @ 70,80"));
+    }
+
+    #[test]
+    fn revisions_outlive_the_server() {
+        let (_, path, base) = ball("restart");
+        let mut s = Server::default();
+        call(&mut s, "open", json!({ "path": path }));
+        assert!(call(&mut s, "set_slider", json!({ "node": "n0", "value": 4, "base_revision": base })).0);
+        // A base this server never saw: refused, with the graph as it is.
+        let (ok, text) = call(&mut s, "set_slider", json!({ "node": "n0", "value": 1, "base_revision": "0123" }));
+        assert!(!ok && text.contains("0123 is not remembered") && text.contains("value=4"), "{text}");
+        let (ok, text) = call(&mut s, "set_slider", json!({ "node": "n0", "value": 1, "base_revision": 7 }));
+        assert!(!ok && text == "'base_revision' must be a string, got 7", "{text}");
+    }
+
+    #[test]
+    fn a_retry_with_the_same_key_is_applied_once() {
+        let (mut s, _, base) = ball("retry");
+        let add = json!({ "type": "Circle", "base_revision": base, "idempotency_key": "k1" });
+        let (ok, first) = call(&mut s, "add_node", add.clone());
+        assert!(ok, "{first}");
+        let (ok, again) = call(&mut s, "add_node", add);
+        assert!(ok && again.ends_with(&first), "{again}");
+        assert_eq!(s.graph.node_ids().len(), 3);
+        let (ok, text) = call(&mut s, "add_node", json!({ "type": "Sphere", "idempotency_key": "k1" }));
+        assert!(!ok && text.contains("already used for a different edit"), "{text}");
+        // A refused edit does not use up its key.
+        assert!(!call(&mut s, "set_slider", json!({ "node": "n0", "value": 9, "idempotency_key": "k2" })).0);
+        assert!(call(&mut s, "set_slider", json!({ "node": "n0", "value": 4, "idempotency_key": "k2" })).0);
+    }
+
+    #[test]
+    fn earlier_revisions_can_be_read() {
+        let (mut s, _, base) = ball("pinned");
+        call(&mut s, "set_slider", json!({ "node": "n0", "value": 4 }));
+        for tool in ["get_graph", "check"] {
+            let (ok, text) = call(&mut s, tool, json!({ "revision": base }));
+            assert!(ok && text.contains("value=2") && text.contains("volume 33.5103"), "{text}");
+        }
+        let (ok, text) = call(&mut s, "inspect", json!({ "node": "n0", "revision": base }));
+        assert!(ok && text.ends_with("N (Number): 1 item\n  [0] 2\n"), "{text}");
+        assert!(call(&mut s, "check", json!({})).1.contains("value=4"));
+        assert!(!call(&mut s, "check", json!({ "revision": "0123" })).0);
+    }
+
+    #[test]
+    fn inspecting_a_node_does_not_hide_a_change_elsewhere() {
+        let (mut s, path, _) = ball("inspect");
+        std::fs::write(&path, BALL.replace("value=2", "value=3")).unwrap();
+        let (ok, text) = call(&mut s, "inspect", json!({ "node": "n1" }));
+        assert!(ok && text.contains("volume 113.0973"), "{text}");
+        // The client still has not been told that n0 changed.
+        let (ok, text) = call(&mut s, "write_graph", json!({ "text": "n0 = Sphere()" }));
+        assert!(!ok && text.starts_with("CONFLICT_STALE_REVISION"), "{text}");
+    }
+
+    #[test]
+    fn a_save_during_the_edit_is_not_overwritten() {
+        let (mut s, path, _) = ball("race");
+        let edited = BALL.replace("value=2", "value=3");
+        std::fs::write(&path, &edited).unwrap();
+        // As if the editor had saved just after the server last read the file.
+        assert!(s.save().unwrap_err().contains("changed on disk during the edit"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+    }
+
+    #[test]
+    fn an_edit_that_cannot_be_saved_is_not_made() {
+        let (mut s, path, base) = ball("unsaved");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        let (ok, text) = call(&mut s, "write_graph", json!({ "text": "n0 = Rectangle()" }));
+        assert!(!ok && text.starts_with("the edit was not made: could not write"), "{text}");
+        assert_eq!(s.revisions.record(&s.graph), base);
+    }
+
+    #[test]
+    fn a_patch_is_saved_as_one_edit() {
+        let (mut s, path, _) = ball("patch");
+        let add = json!({ "op": "add_node", "type": "Slider", "as": "x" });
+        let (ok, text) = call(&mut s, "patch", json!({ "ops": [add, { "op": "connect", "from": "x.N", "to": "n1.size" }] }));
+        assert!(!ok && text.starts_with("op 2 of 2: n1 has no input 'size'"), "{text}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), BALL);
+        let (ok, text) = call(&mut s, "patch", json!({ "ops": [add, { "op": "connect", "from": "x.N", "to": "n1.x" }] }));
+        assert!(ok && text.contains("Problems:\n  none"), "{text}");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("n1 = Sphere(x=n2.N,"));
     }
 
     #[test]

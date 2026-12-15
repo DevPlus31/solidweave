@@ -9,6 +9,8 @@
 use node_graph::{Graph, NodeId, Solid};
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::io;
+use std::path::Path;
 use std::rc::Rc;
 
 /// Canvas position of each node.
@@ -21,10 +23,11 @@ pub const EXTENSION: &str = "swv";
 
 /// (menu name, graph text). Each is checked by a test to load and evaluate
 /// without errors.
-pub const EXAMPLES: [(&str, &str); 3] = [
+pub const EXAMPLES: [(&str, &str); 4] = [
     ("Machined block (booleans)", MACHINED_BLOCK),
     ("Drilled plate (holes)", DRILLED_PLATE),
     ("Turned parts (revolve)", TURNED_PARTS),
+    ("Pipe tee (crossing pipes)", PIPE_TEE),
 ];
 
 /// A block with a slot cut through it and a rib joined on, all from sliders.
@@ -94,6 +97,35 @@ n13 = Sphere(x=0, y=0, z=n11.N, radius=n12.N)
 n14 = Volume(solid=n5.S)
 ";
 
+/// A pipe with a smaller branch leaning out of its side: the outsides are
+/// joined, then both bores cut.
+const PIPE_TEE: &str = "\
+n0 = Slider(value=10, range=5..30)
+n1 = Slider(value=8, range=2..28)
+n2 = Slider(value=60, range=20..200)
+n3 = Circle(x=0, y=0, radius=n0.N)
+n4 = Extrude(profile=n3.C, height=n2.N)
+n5 = Circle(x=0, y=0, radius=n1.N)
+n6 = Extrude(profile=n5.C, height=n2.N)
+n7 = Slider(value=7, range=3..28)
+n8 = Slider(value=5, range=1..26)
+n9 = Slider(value=35, range=15..100)
+n10 = Circle(x=0, y=0, radius=n7.N)
+n11 = Extrude(profile=n10.C, height=n9.N)
+n12 = Circle(x=0, y=0, radius=n8.N)
+n13 = Extrude(profile=n12.C, height=n9.N)
+n14 = Slider(value=70, range=30..150)
+n15 = Slider(value=25, range=0..200)
+n16 = Rotate(solid=n11.S, x=0, y=n14.N, z=0)
+n17 = MoveSolid(solid=n16.S, x=0, y=0, z=n15.N)
+n18 = Rotate(solid=n13.S, x=0, y=n14.N, z=0)
+n19 = MoveSolid(solid=n18.S, x=0, y=0, z=n15.N)
+n20 = SolidUnion(A=n4.S, B=n17.S)
+n21 = SolidDifference(A=n20.S, B=n6.S)
+n22 = SolidDifference(A=n21.S, B=n19.S)
+n23 = Volume(solid=n22.S)
+";
+
 /// The example whose menu name starts with `name_start`.
 pub fn example(name_start: &str) -> Graph {
     let (_, text) = EXAMPLES.iter().find(|(n, _)| n.starts_with(name_start)).expect("an example of that name");
@@ -141,6 +173,26 @@ pub fn load_text(text: &str) -> Result<(Graph, Positions), String> {
         }
     }
     Ok((graph, positions))
+}
+
+/// A file's text, or `None` if there is no such file.
+pub fn read_file(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("could not read {}: {e}", path.display())),
+    }
+}
+
+/// Writes a file whole: to a temporary file beside it, then renamed into
+/// place. The editor and the MCP server read each other's saves, and a plain
+/// write could be caught half done, which reads as an empty or cut-off graph.
+pub fn write_file(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    let name = path.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?;
+    let temp = path.with_file_name(format!(".{}.{}.tmp", name.to_string_lossy(), std::process::id()));
+    std::fs::write(&temp, contents).and_then(|()| std::fs::rename(&temp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
 }
 
 // ───────────────────────────── Undo ─────────────────────────────
@@ -207,10 +259,27 @@ pub fn result_solids(graph: &Graph) -> Vec<(NodeId, Rc<dyn Solid>)> {
     graph.result_solids()
 }
 
+/// Nodes the user chose to show or hide in the 3D preview. The others follow
+/// the default: results are shown, steps are not.
+pub type PreviewChoices = HashMap<NodeId, bool>;
+
+/// Whether a node's solids are drawn in the 3D preview.
+pub fn is_previewed(graph: &Graph, id: NodeId, choices: &PreviewChoices) -> bool {
+    choices.get(&id).copied().unwrap_or_else(|| result_solids(graph).iter().any(|(r, _)| *r == id))
+}
+
 /// The solids as one `.usda` layer, one BrepArray prim each, as `UsdExport` writes.
 pub fn usda(solids: &[Rc<dyn Solid>]) -> String {
-    let breps: Vec<_> = solids.iter().enumerate().map(|(i, s)| s.to_brep_array(&format!("Solid_{i}"))).collect();
-    usd_brep::layer_to_usda(&breps)
+    usd_brep::layer_to_usda(&brep_arrays(solids))
+}
+
+/// The same layer as [`usda`], in USD's binary format.
+pub fn usdc(solids: &[Rc<dyn Solid>]) -> Vec<u8> {
+    usd_brep::layer_to_usdc(&brep_arrays(solids))
+}
+
+fn brep_arrays(solids: &[Rc<dyn Solid>]) -> Vec<usd_brep::BrepArray> {
+    solids.iter().enumerate().map(|(i, s)| s.to_brep_array(&format!("Solid_{i}"))).collect()
 }
 
 /// The solids' tessellation as ASCII STL.
@@ -290,6 +359,22 @@ mod tests {
     }
 
     #[test]
+    fn files_are_replaced_whole_and_leave_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("solidweave-write-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder/inside")).unwrap();
+        let path = dir.join("part.swv");
+        write_file(&path, "a longer first version").unwrap();
+        write_file(&path, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        // A failed write (the target is a folder) cleans up too.
+        assert!(write_file(&dir.join("folder"), "x").is_err());
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["folder", "part.swv"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn error_notes_are_not_saved() {
         let mut g = Graph::from_text("n0 = Slider(value=0, range=0..10)\nn1 = Rectangle(x=n0.N)").unwrap();
         g.evaluate();
@@ -321,6 +406,11 @@ mod tests {
         let breps = usd_brep::BrepArray::read_all(&text).unwrap();
         assert_eq!(breps.len(), 3);
         for b in &breps {
+            assert!(usd_brep::validate(b).is_empty(), "{}", b.name);
+        }
+        let binary = usd_brep::BrepArray::read_bytes(&usdc(&solids)).unwrap();
+        assert_eq!(binary.len(), 3);
+        for b in &binary {
             assert!(usd_brep::validate(b).is_empty(), "{}", b.name);
         }
         let facets = stl(&solids).matches("facet normal").count();

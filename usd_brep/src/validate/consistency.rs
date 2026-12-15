@@ -275,7 +275,7 @@ impl Checker<'_> {
                 "brep" => b.brep_count(),
                 _ => continue,
             } as i64;
-            if count > 0 && let Some(i) = s.indices.iter().find(|i| !(0..count).contains(i)) {
+            if count > 0 && let Some(i) = s.indices.iter().find(|&&i| !(0..count).contains(&i.into())) {
                 self.fail("BA_680", format!("subset '{name}': {kind} {i} does not exist, there are {count}"));
             }
             for &i in &s.indices {

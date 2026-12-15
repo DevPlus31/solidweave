@@ -74,6 +74,7 @@ fn sound_files() -> Vec<(&'static str, String)> {
         ("cube_and_point", cube_and_point().to_usda()),
         ("cube_with_subsets", with_subset("[2, 3]", "/Red")),
         ("relative_material", with_subset("[2, 3]", "../../Red")),
+        ("subsets_written_again", BrepArray::read_all(&with_subset("[2, 3]", "/Red")).unwrap()[0].to_usda()),
         // A plane whose origin is far away, the face itself being near.
         ("far_plane_origin", with(cube, |b| {
             let x = b.planes.ref_direction[0];

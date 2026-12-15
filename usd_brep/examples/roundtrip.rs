@@ -1,5 +1,5 @@
 //! Read → write → read every BrepArray and check nothing changed. Exits 1 if
-//! anything did. Material subsets are left out: `to_usda` does not write them.
+//! anything did.
 use usd_brep::BrepArray;
 
 fn strip(mut b: BrepArray) -> BrepArray {
@@ -7,7 +7,6 @@ fn strip(mut b: BrepArray) -> BrepArray {
     b.read_issues.clear();
     b.path.clear();
     b.api_schemas.clear();
-    b.subsets.clear();
     b
 }
 

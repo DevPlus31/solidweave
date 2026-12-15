@@ -322,10 +322,10 @@ them is not in the repository.
 | Check | Result |
 |---|---|
 | NVIDIA's `.usda` files parsed (2026-10-13) | 137 / 137 |
-| Exact read → write → read round trips, material subsets aside, which are not written (2026-12-15) | 131 / 131 (2 others are deliberately unreadable) |
+| Exact read → write → read round trips, material bindings included (2026-12-15) | 131 / 131 (2 others are deliberately unreadable) |
 | Same pass/fail verdict as NVIDIA's Python validator | 129 / 129 files of `TestFiles/`; 132 / 132 on 2026-10-13 |
 | Defect each `Test_BA_xxx` file targets is reported | 107 / 107 |
-| Files that each break one of the 17 rules between arrays and geometry (`broken_files.py`) | same verdict as NVIDIA's validator on 24 / 24 |
+| Files that each break one of the 17 rules between arrays and geometry (`broken_files.py`) | same verdict as NVIDIA's validator on 25 / 25 |
 | `.usdc` files OpenUSD wrote, read by us (`usdc_exchange.py`, NVIDIA's files) | 155 / 155 in each of 8 versions, the same as the text files |
 | `.usdc` files we wrote, read by OpenUSD | 154 / 155 the same; 1 refused (it holds a matrix) |
 | NVIDIA's Python validator on our exports | 27 / 27 files pass |
@@ -459,3 +459,7 @@ depends on it), under 1 ms for the battery; 18 ms of interface code per frame
    interface thread, so that large parts do not stop the window.
 7. Done: the 17 validator rules between arrays and geometry.
 8. Done: binary `.usdc` files, read and written without other libraries.
+9. Done: material bindings, of a whole BrepArray and of subsets (which faces or
+   Breps use which material), are read and written in both formats. The
+   materials themselves are not written, only an empty `over` at each path, so
+   layer the file with the one that defines them.

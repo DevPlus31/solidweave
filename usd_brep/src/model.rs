@@ -266,8 +266,12 @@ pub struct BrepArray {
     pub spheres: Spheres,
     pub tori: Tori,
 
-    /// Material subsets, when read from a file. They are checked but not
-    /// written back.
+    /// Absolute paths the whole prim is bound to with `material:binding`: the
+    /// material of every face that no subset binds to another.
+    pub materials: Vec<String>,
+    /// As in [`GeomSubset::missing_materials`].
+    pub missing_materials: Vec<String>,
+    /// The faces or Breps bound to each material.
     pub subsets: Vec<GeomSubset>,
 
     /// What was authored in the source file: attribute name → declared type.
@@ -614,8 +618,10 @@ pub struct GeomSubset {
     pub name: String,
     /// `face` (the default) or `brep`.
     pub element_type: String,
-    pub indices: Vec<i64>,
-    /// Paths bound with `material:binding`.
+    /// `familyName`, such as `materialBind`, where the file gives one.
+    pub family: Option<String>,
+    pub indices: Vec<i32>,
+    /// Absolute paths bound with `material:binding`.
     pub materials: Vec<String>,
     /// Those of `materials` with no prim in the file. Left empty when the file
     /// pulls in other files, which may hold them.
@@ -630,26 +636,79 @@ impl GeomSubset {
         }
         let value = |name: &str| prim.attr(name).and_then(|a| a.value.as_ref());
         let indices = match value("indices")? {
-            Lit::List(items) => items.iter().filter_map(Lit::as_f64).map(|v| v as i64).collect(),
+            Lit::List(items) => items.iter().filter_map(Lit::as_f64).map(|v| v as i32).collect(),
             _ => return None,
         };
-        let element_type = match value("elementType") {
-            Some(Lit::Str(s)) => s.clone(),
-            _ => "face".into(),
-        };
-        let targets = match value("material:binding") {
-            Some(Lit::List(items)) => items.as_slice(),
-            Some(one) => std::slice::from_ref(one),
-            None => &[],
-        };
-        let path = |l: &Lit| if let Lit::Path(p) = l { Some(usda::absolute_path(&prim.path, p)) } else { None };
+        let token = |name: &str| if let Some(Lit::Str(s)) = value(name) { Some(s.clone()) } else { None };
         Some(GeomSubset {
             name: prim.name.clone(),
-            element_type,
+            element_type: token("elementType").unwrap_or_else(|| "face".into()),
+            family: token("familyName"),
             indices,
-            materials: targets.iter().filter_map(path).collect(),
+            materials: bound_materials(prim),
             missing_materials: Vec::new(),
         })
+    }
+
+    /// The `def GeomSubset` block inside its BrepArray's, bound to `materials`.
+    fn write_prim(&self, s: &mut String, materials: &[String]) {
+        let _ = write!(s, "\n    def GeomSubset {}", usda::quote(&self.name));
+        if !materials.is_empty() {
+            s.push_str(" (\n        prepend apiSchemas = [\"MaterialBindingAPI\"]\n    )");
+        }
+        let _ = write!(s, "\n    {{\n        uniform token elementType = {}\n", usda::quote(&self.element_type));
+        if let Some(family) = &self.family {
+            let _ = writeln!(s, "        uniform token familyName = {}", usda::quote(family));
+        }
+        let _ = writeln!(s, "        uniform int[] indices = {:?}", self.indices);
+        write_binding(s, 8, materials);
+        s.push_str("    }\n");
+    }
+}
+
+/// The absolute paths of a prim's `material:binding`.
+fn bound_materials(prim: &Prim) -> Vec<String> {
+    let targets = match prim.attr("material:binding").and_then(|a| a.value.as_ref()) {
+        Some(Lit::List(items)) => items.as_slice(),
+        Some(one) => std::slice::from_ref(one),
+        None => &[],
+    };
+    let path = |l: &Lit| if let Lit::Path(p) = l { Some(usda::absolute_path(&prim.path, p)) } else { None };
+    targets.iter().filter_map(path).collect()
+}
+
+fn write_binding(s: &mut String, indent: usize, materials: &[String]) {
+    let targets: Vec<String> = materials.iter().map(|m| format!("<{m}>")).collect();
+    let _ = match targets.as_slice() {
+        [] => Ok(()),
+        [one] => writeln!(s, "{:indent$}rel material:binding = {one}", ""),
+        many => writeln!(s, "{:indent$}rel material:binding = [{}]", "", many.join(", ")),
+    };
+}
+
+/// Prims by name, each written as an empty `over`. An `over` adds nothing of
+/// its own: it stands where a material is, for a binding to point at (BA_682),
+/// and the file that defines the material fills it in when both are layered.
+#[derive(Default)]
+struct Overs(BTreeMap<String, Overs>);
+
+impl Overs {
+    /// Adds the prim at an absolute path. A path that names no prim is left out.
+    fn add(&mut self, path: &str) {
+        let is_name = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if let Some(path) = path.strip_prefix('/')
+            && path.split('/').all(is_name) {
+                path.split('/').fold(self, |at, name| at.0.entry(name.into()).or_default());
+            }
+    }
+
+    fn write(&self, s: &mut String, indent: usize) {
+        let pad = " ".repeat(indent);
+        for (name, below) in &self.0 {
+            let _ = write!(s, "\n{pad}over {}\n{pad}{{", usda::quote(name));
+            below.write(s, indent + 4);
+            let _ = writeln!(s, "{}{pad}}}", if below.0.is_empty() { "\n" } else { "" });
+        }
     }
 }
 
@@ -670,6 +729,7 @@ impl BrepArray {
             name: prim.name.clone(),
             path: prim.path.clone(),
             api_schemas: prim.api_schemas.clone(),
+            materials: bound_materials(prim),
             subsets: prim.children.iter().filter_map(GeomSubset::from_prim).collect(),
             ..Default::default()
         };
@@ -713,8 +773,10 @@ impl BrepArray {
             .map(|prim| {
                 let mut b = BrepArray::from_prim(prim);
                 if !layer.uses_other_files {
+                    let missing = |of: &[String]| of.iter().filter(|m| !paths.contains(m.as_str())).cloned().collect();
+                    b.missing_materials = missing(&b.materials);
                     for s in &mut b.subsets {
-                        s.missing_materials = s.materials.iter().filter(|m| !paths.contains(m.as_str())).cloned().collect();
+                        s.missing_materials = missing(&s.materials);
                     }
                 }
                 b
@@ -792,33 +854,71 @@ impl BrepArray {
         if self.name.is_empty() { "Brep" } else { &self.name }
     }
 
-    /// The `def BrepArray` block for this prim.
-    fn write_prim(&self, s: &mut String) {
-        let _ = write!(s, "def BrepArray {} (\n    prepend apiSchemas = [", usda::quote(self.prim_name()));
-        for (i, a) in self.api_schemas_for_write().iter().enumerate() {
-            if i > 0 {
-                s.push_str(", ");
-            }
-            s.push_str(&usda::quote(a));
+    /// The materials this prim and its subsets are bound to, without those
+    /// that were missing where it was read.
+    fn known_materials(&self) -> impl Iterator<Item = &String> {
+        let own = std::iter::once((&self.materials, &self.missing_materials));
+        own.chain(self.subsets.iter().map(|s| (&s.materials, &s.missing_materials)))
+            .flat_map(|(all, missing)| all.iter().filter(move |m| !missing.contains(m)))
+    }
+
+    /// Where a material is once this prim is written at the root: one below
+    /// the prim moves with it.
+    fn written_path(&self, material: &str) -> String {
+        match material.strip_prefix(&self.path) {
+            Some(below) if !self.path.is_empty() && below.starts_with('/') => format!("/{}{below}", self.prim_name()),
+            _ => material.into(),
         }
-        s.push_str("]\n)\n{\n");
+    }
+
+    /// The `def BrepArray` block for this prim, with `overs` below it.
+    fn write_prim(&self, s: &mut String, overs: &Overs) {
+        let _ = write!(s, "def BrepArray {}", usda::quote(self.prim_name()));
+        let written = |of: &[String]| of.iter().map(|m| self.written_path(m)).collect::<Vec<_>>();
+        let mut apis: Vec<String> = self.api_schemas_for_write().iter().map(|a| usda::quote(a)).collect();
+        // Not a schema of the Brep's own, so not one BA_583 asks for.
+        let binding = usda::quote("MaterialBindingAPI");
+        if !self.materials.is_empty() && !apis.contains(&binding) {
+            apis.push(binding);
+        }
+        // OpenUSD refuses a file with an empty list here.
+        if !apis.is_empty() {
+            let _ = write!(s, " (\n    prepend apiSchemas = [{}]\n)", apis.join(", "));
+        }
+        s.push_str("\n{\n");
         s.push_str(&self.write_attributes(4));
+        write_binding(s, 4, &written(&self.materials));
+        for subset in &self.subsets {
+            subset.write_prim(s, &written(&subset.materials));
+        }
+        overs.write(s, 4);
         s.push_str("}\n");
     }
 }
 
 /// A complete `.usda` layer holding each BrepArray as a sibling root prim,
 /// the first one being the default prim. Prim names must be unique.
+///
+/// The materials that prims and subsets are bound to are not defined here, as
+/// only their paths are known: each is an empty `over`, unless the file it was
+/// read from had none either.
 pub fn layer_to_usda(breps: &[BrepArray]) -> String {
     let mut s = String::from("#usda 1.0\n(\n");
     if let Some(first) = breps.first() {
         let _ = writeln!(s, "    defaultPrim = {}", usda::quote(first.prim_name()));
     }
     s.push_str("    metersPerUnit = 1\n    upAxis = \"Z\"\n)\n");
+    let mut overs = Overs::default();
+    for b in breps {
+        b.known_materials().for_each(|m| overs.add(&b.written_path(m)));
+    }
     for b in breps {
         s.push('\n');
-        b.write_prim(&mut s);
+        let mut below = overs.0.remove(b.prim_name()).unwrap_or_default();
+        below.0.retain(|name, _| b.subsets.iter().all(|subset| subset.name != *name));
+        b.write_prim(&mut s, &below);
     }
+    overs.write(&mut s, 0);
     s
 }
 
@@ -998,5 +1098,102 @@ mod tests {
         assert_eq!(back[1].vertex_points, vec![[2.0, 0.0, 0.0]]);
         // A one-prim layer is exactly what to_usda writes.
         assert_eq!(layer_to_usda(&[prim("A", 1.0)]), prim("A", 1.0).to_usda());
+    }
+
+    fn bound(name: &str, indices: &[i32], materials: &[&str]) -> GeomSubset {
+        GeomSubset {
+            name: name.into(),
+            element_type: "face".into(),
+            indices: indices.into(),
+            materials: materials.iter().map(|m| m.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn subsets_survive_both_formats() {
+        let mut a = BrepArray { name: "A".into(), ..Default::default() };
+        a.subsets = vec![
+            bound("red", &[0, 2], &["/World/Looks/Red"]),
+            bound("two", &[1], &["/World/Looks/Red", "/World/Looks/Blue"]),
+            bound("plain", &[], &[]),
+            // Beyond any face; the validator says so, and writing it must not panic.
+            bound("far", &[-1, i32::MAX], &["/World/Looks/Blue"]),
+        ];
+        a.subsets[0].family = Some("materialBind".into());
+        a.subsets[1].element_type = "brep".into();
+        let mut b = BrepArray { name: "B".into(), ..Default::default() };
+        b.subsets = vec![bound("red", &[0], &["/World/Looks/Red"])];
+        let both = [a, b];
+        for bytes in [layer_to_usda(&both).into_bytes(), layer_to_usdc(&both)] {
+            let back = BrepArray::read_bytes(&bytes).unwrap();
+            assert_eq!(back.len(), 2);
+            for (back, b) in back.iter().zip(&both) {
+                assert_eq!(back.subsets, b.subsets);
+            }
+        }
+        // One prim for each material, however many subsets use it.
+        let text = layer_to_usda(&both);
+        for name in ["World", "Looks", "Red", "Blue"] {
+            assert_eq!(text.matches(&format!("over \"{name}\"")).count(), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_material_for_the_whole_prim_survives_both_formats() {
+        let mut b = BrepArray { name: "A".into(), path: "/World/A".into(), ..Default::default() };
+        b.materials = vec!["/Looks/Red".into(), "/World/A/Own".into(), "/Looks/Gone".into()];
+        b.missing_materials = vec!["/Looks/Gone".into()];
+        for bytes in [b.to_usda().into_bytes(), layer_to_usdc(std::slice::from_ref(&b))] {
+            let back = BrepArray::read_bytes(&bytes).unwrap().remove(0);
+            assert_eq!(back.materials, ["/Looks/Red", "/A/Own", "/Looks/Gone"]);
+            assert_eq!(back.missing_materials, ["/Looks/Gone"]);
+            assert_eq!(back.api_schemas, ["MaterialBindingAPI"]);
+            // Written again, the schema is not listed twice.
+            assert_eq!(back.to_usda().matches("MaterialBindingAPI").count(), 1);
+        }
+        // Its absence in a file is no fault of the Brep's schemas.
+        assert!(!b.api_schemas_for_write().contains(&"MaterialBindingAPI".to_string()));
+    }
+
+    #[test]
+    fn an_empty_prim_lists_no_schemas() {
+        let text = BrepArray::default().to_usda();
+        assert!(!text.contains("apiSchemas"), "{text}");
+        assert_eq!(BrepArray::read_all(&text).unwrap()[0].name, "Brep");
+    }
+
+    #[test]
+    fn a_material_that_was_missing_stays_missing() {
+        let mut b = BrepArray { name: "A".into(), ..Default::default() };
+        b.subsets = vec![bound("s", &[0], &["/Looks/Red", "/Looks/Gone"])];
+        b.subsets[0].missing_materials = vec!["/Looks/Gone".into()];
+        assert_eq!(BrepArray::read_all(&b.to_usda()).unwrap()[0].subsets, b.subsets);
+    }
+
+    #[test]
+    fn a_material_below_the_prim_moves_with_it() {
+        let text = r#"#usda 1.0
+def "World"
+{
+    def BrepArray "A"
+    {
+        def Material "Red"
+        {
+        }
+        def GeomSubset "s"
+        {
+            uniform int[] indices = [0]
+            rel material:binding = <../Red>
+        }
+    }
+}
+"#;
+        let a = BrepArray::read_all(text).unwrap().remove(0);
+        assert_eq!(a.subsets[0].materials, ["/World/A/Red"]);
+        let layer = usda::parse(&a.to_usda()).unwrap();
+        assert_eq!(layer.all_prims().iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["/A", "/A/s", "/A/Red"]);
+        let back = BrepArray::from_layer(&layer).remove(0);
+        assert_eq!(back.subsets, vec![bound("s", &[0], &["/A/Red"])]);
     }
 }

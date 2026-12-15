@@ -20,7 +20,8 @@ cad_app ──► node_graph ──► mini_brep ◄── usd_brep
 ```
 
 Only `cad_app` has external dependencies (eframe/egui 0.36, egui-snarl 0.12,
-rfd 0.17 for file dialogs, ureq 3 and serde_json 1 for the AI assistant). Sizes (src, with tests): mini_brep ~7,500 lines,
+rfd 0.17 for file dialogs, ureq 3 and serde_json 1 for the AI assistant, png
+and base64 for its pictures). Sizes (src, with tests): mini_brep ~7,500 lines,
 node_graph ~2,200, usd_brep ~5,800, cad_app ~3,300.
 
 ### cad_app (egui 0.36 / eframe, egui-snarl 0.12, rfd 0.17, ureq 3, serde_json 1)
@@ -66,7 +67,8 @@ The desktop editor: `cargo run -p cad_app`.
   report, and tools that map one to one onto `node_graph::Command`, plus
   `write_graph` (through `Graph::from_text`), `check`, `patch` (several
   commands or none) and `inspect` (what one node outputs: numbers, points,
-  each solid's size, volume, separate pieces and hollows). Refused commands
+  each solid's size, volume, separate pieces and hollows), `check_fit` and
+  `render` (both below). Refused commands
   go back to it as tool errors that say what would work. When it stops,
   `Graph::check` runs; if there are problems they go back to it, up to 3
   times. At most 25 requests per prompt. The whole turn is one undo step.
@@ -75,6 +77,14 @@ The desktop editor: `cargo run -p cad_app`.
   `cargo test -p cad_app -- --ignored` runs one live session. A reply that
   was cut off or declined ends the turn with an error and runs none of its
   tool calls.
+- Pictures (`render.rs`): the `render` tool draws the solids in software, so
+  the MCP server needs no window or graphics card: parallel projection, depth
+  buffer, 2x2 samples per pixel, a colour per node and dark edge lines, 1000 x
+  700 PNG. Nine named views; `nodes`, `hide` and `focus` choose what is drawn;
+  `section` (`y=0`) removes the viewer's side of a plane. A line of sight that
+  leaves a solid more often than it enters it began inside, which is where the
+  hatched cut face goes; this also holds where two parts fit exactly. The
+  surfboard takes 0.4 to 1 s in a release build.
 - Measuring the assistant (`prompts.rs`, `measure.rs`, `bin/measure_ai.rs`):
   29 prompts, 24 for new parts and 5 that change one, each with a reference
   graph. The references' volumes agree with ones worked out by hand to 1e-8
@@ -244,6 +254,21 @@ export).
   `#` comments ignored. Wires go through `connect`, so mismatches and cycles
   are refused; errors name the line. Constants other than an input's
   default are refused: numbers come from Sliders, so they stay editable.
+- A number input takes a wire, a constant (`y=90`) or a formula
+  (`x=n0.N / 2 - 5`; `formula.rs`, `set_input`): `+ - * /`, brackets, `pi` and 13
+  functions, angles in degrees. Each output a formula reads is also a wire, so
+  several wires can lead into one input, and the cycle check, recomputing and
+  the canvas need nothing special. Formulas work item by item on lists. Removing
+  a node a formula reads, or one of its wires, gives the input its default
+  back. Versions before 2026-12-15 cannot read a file with constants.
+- `Graph::check_fit` (`fit.rs`): intersects every two result solids whose boxes
+  meet, then does so again, with `check`, for each slider at either end of its
+  range, one at a time. It reports only what is new there: problems,
+  overlaps, and changes in the number of pieces or hollows. Parts that touch do
+  not overlap; where the kernel refuses a pair that nearly touches, the report
+  says it could not tell. It puts the results back afterwards instead of
+  recomputing. Combinations of sliders are not tried. It stops after
+  `max_seconds` and lists what it did not get to.
 - Any node can have a name (`set_label`, the AI's `set_name` tool), written
   `n3 = Slider(name="plate thickness", value=6, range=1..20)` and shown in the
   check report. Wires use ids, so names need not be unique and renaming
@@ -338,14 +363,22 @@ and `brep_geometry_validator.exe` need a built SMLib; see `CLAUDE.md`.
 
 ### The e-surfboard (`designs/`)
 
-`e_surfboard.swv` is the largest part so far: 599 nodes (297 sliders), 33
-solids in 26 named parts. Its check is clean, also with each of the 16 main
-sliders at either end of its range, and no two parts overlap in any of those
-cases. NVIDIA's Python validator and level 2 geometry checks find nothing
+`e_surfboard.swv` is the largest part so far: 318 nodes (16 sliders), 33
+solids in 26 named parts. It had 599 nodes before inputs could be constants;
+`check` reports the same volume, area, box and counts for every solid.
+`check_fit` is clean over all 32 slider ends (90 s in a release build).
+
+The same graph always exports the same bytes, in debug and release builds
+(`.usda`, `.usdc` and `.stl`; tried on this machine only), so design files can be
+compared with git. The 599-node graph and this one export identical files. The
+kernel must not let the order of a `HashMap` reach a result: sort, or use a
+`BTreeMap`.
+
+NVIDIA's Python validator and level 2 geometry checks find nothing
 wrong and SMLib loads all 33 solids as manifold. It is a shape study: buoyancy,
 strength, sealing and the jet's performance are not calculated.
 
-Times on the development machine, `cargo run` build: 1.2 s to build the whole
+Times on the development machine, `cargo run` build, with the 599 nodes: 1.2 s to build the whole
 board, 0.9 to 1.1 s after a change to the hull's outline (nearly everything
 depends on it), under 1 ms for the battery; 18 ms of interface code per frame
 (median).

@@ -5,7 +5,12 @@ compare volume, area, topology counts and shells.
     python smlib_boolean.py <usd-brep checkout> cases.json
 
 Needs a built checkout and Python 3.12 (see smlib_import.py). Exits 1 if any
-volume differs by more than 1e-6 relative, or any count differs.
+volume differs by more than 1e-5 relative (SMLib integrates curved solids
+numerically, to a few parts in a million), any area by more than 1e-3, or any
+count of a solid with only flat faces. Counts of curved results may differ
+without either being wrong, and are only reported: SMLib keeps the seam of a
+cylinder or sphere where an uncut face crosses it, mini_brep merges across it
+and splits curved faces that are not (u, v) rectangles.
 """
 import json
 import os
@@ -23,19 +28,36 @@ def main():
     import usd_brep as sm
 
     ops = {"Union": sm.boolean_union, "Difference": sm.boolean_difference, "Intersection": sm.boolean_intersection}
-    box = lambda b: sm.create_box((b[0], b[1], b[2]), b[3], b[4], b[5])
+    builders = {
+        "box": sm.create_box,
+        "cylinder": sm.create_cylinder,
+        "sphere": sm.create_sphere,
+        "torus": sm.create_torus,
+        "cone": sm.create_cone,
+    }
+
+    def build(s):
+        solid = builders[s["kind"]](tuple(s["p"][:3]), *s["p"][3:])
+        for axis, degrees in zip([(1, 0, 0), (0, 1, 0)], s["turn"]):
+            if degrees:
+                sm.rotate(solid, (0, 0, 0), axis, degrees)
+        return solid
+
     ok_all = True
     for case in json.load(open(sys.argv[2])):
-        r = ops[case["op"]](box(case["a"]), box(case["b"]))
+        r = ops[case["op"]](build(case["a"]), build(case["b"]))
         v = r.volume(relative_accuracy=1e-10)
         counts = (r.vertex_count(), r.edge_count(), r.face_count())
         ours = (case["V"], case["E"], case["F"])
         dv = abs(v - case["volume"]) / max(abs(v), 1e-12)
-        ok = dv < 1e-6 and counts == ours and r.is_manifold_solid()
+        da = abs(r.area(relative_accuracy=1e-8) / case["area"] - 1)
+        flat = case["a"]["kind"] == case["b"]["kind"] == "box"
+        ok = dv < 1e-5 and da < 1e-3 and (counts == ours or not flat) and r.is_manifold_solid()
         ok_all &= ok
         print(
             f"{'PASS' if ok else 'FAIL'}  {case['name']:<22} volume ours {case['volume']:.9f} SMLib {v:.9f} "
             f"(rel {dv:.1e})  V/E/F ours {ours} SMLib {counts}"
+            f"{'' if counts == ours else '  divided differently'}"
         )
     sys.exit(0 if ok_all else 1)
 

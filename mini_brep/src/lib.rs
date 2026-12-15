@@ -1,12 +1,13 @@
 //! mini_brep — a small, dependency-free Boundary Representation (B-rep) in Rust.
 //!
 //! Structure:
-//!   Geometry : Point (Vec3), Curve (Line, Circle),
+//!   Geometry : Point (Vec3), Curve (Line, Circle, Ellipse, and the curve in
+//!              which any two surfaces cross),
 //!              Surface (Plane, Cylinder, Cone, Sphere, Torus)
 //!   Topology : Solid → Shell → Face → Loop → CoEdge → Edge → Vertex
 //!   Faces may have holes; solids may have through-holes (genus > 0).
 //!   Building : extrude (profiles with holes), revolve, sphere, torus, and
-//!              booleans of planar solids (`boolean.rs`).
+//!              booleans (`boolean.rs`, `curved.rs`).
 //!
 //! Curves and surfaces use the parameterisations of NVIDIA's OpenUSD
 //! BrepArray schema, so exporting needs no conversion. Closed surfaces follow
@@ -18,7 +19,12 @@
 //! Rc<RefCell<..>> graphs and keeps the structure easy to serialize and copy.
 
 mod boolean;
+mod curved;
+mod shells;
+mod traced;
+mod trim;
 pub use boolean::{BooleanError, BooleanOp};
+pub use traced::Traced;
 
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
@@ -93,7 +99,15 @@ pub enum Curve {
     /// C(t) = center + radius · (cos t · ref_dir + sin t · (axis × ref_dir)),
     /// t in radians; `axis` and `ref_dir` are perpendicular unit vectors.
     Circle { center: Vec3, axis: Vec3, ref_dir: Vec3, radius: f64 },
+    /// C(t) = center + x_radius · cos t · ref_dir + y_radius · sin t · (axis × ref_dir).
+    Ellipse { center: Vec3, axis: Vec3, ref_dir: Vec3, x_radius: f64, y_radius: f64 },
+    /// Where two surfaces cross, if that is none of the above.
+    Traced(std::sync::Arc<Traced>),
 }
+
+/// A curve as a smooth piecewise cubic: at each joint the parameter (from 0
+/// up), the point, and the change of the point per unit of the parameter.
+pub type CubicJoints = Vec<(f64, [f64; 3], [f64; 3])>;
 
 impl Curve {
     pub fn point_at(&self, t: f64) -> Vec3 {
@@ -102,10 +116,44 @@ impl Curve {
             Curve::Circle { center, axis, ref_dir, radius } => {
                 center + (ref_dir * t.cos() + axis.cross(ref_dir) * t.sin()) * radius
             }
+            Curve::Ellipse { center, axis, ref_dir, x_radius, y_radius } => {
+                center + ref_dir * (x_radius * t.cos()) + axis.cross(ref_dir) * (y_radius * t.sin())
+            }
+            Curve::Traced(ref c) => c.point_at(t),
+        }
+    }
+
+    /// dC/dt.
+    pub fn derivative_at(&self, t: f64) -> Vec3 {
+        match *self {
+            Curve::Line { dir, .. } => dir,
+            Curve::Circle { axis, ref_dir, radius, .. } => (axis.cross(ref_dir) * t.cos() - ref_dir * t.sin()) * radius,
+            Curve::Ellipse { axis, ref_dir, x_radius, y_radius, .. } => {
+                axis.cross(ref_dir) * (y_radius * t.cos()) - ref_dir * (x_radius * t.sin())
+            }
+            Curve::Traced(ref c) => c.at(t).1,
+        }
+    }
+
+    /// C(t) and dC/dt, for a traced curve quicker than one by one.
+    fn point_and_derivative(&self, t: f64) -> (Vec3, Vec3) {
+        match self {
+            Curve::Traced(c) => c.at(t),
+            _ => (self.point_at(t), self.derivative_at(t)),
+        }
+    }
+
+    /// The parameter interval after which a closed curve repeats.
+    pub fn period(&self) -> Option<f64> {
+        match self {
+            Curve::Line { .. } => None,
+            Curve::Circle { .. } | Curve::Ellipse { .. } => Some(TAU),
+            Curve::Traced(c) => c.is_closed().then(|| c.range().1 - c.range().0),
         }
     }
 
     /// Parameter of the curve point nearest to `p` (a circle's is in (−π, π]).
+    /// For a curve other than a line or circle, `p` must be close to it.
     pub fn param_of(&self, p: Vec3) -> f64 {
         match *self {
             Curve::Line { origin, dir } => (p - origin).dot(dir),
@@ -113,7 +161,65 @@ impl Curve {
                 let d = p - center;
                 d.dot(axis.cross(ref_dir)).atan2(d.dot(ref_dir))
             }
+            Curve::Ellipse { center, axis, ref_dir, x_radius, y_radius } => {
+                let d = p - center;
+                let mut t = (d.dot(axis.cross(ref_dir)) / y_radius).atan2(d.dot(ref_dir) / x_radius);
+                // Exact for points on the ellipse; a few steps of Newton's
+                // method bring others to the nearest point.
+                for _ in 0..4 {
+                    let v = self.derivative_at(t);
+                    let next = t + (p - self.point_at(t)).dot(v) / v.dot(v);
+                    if (self.point_at(next) - p).length() >= (self.point_at(t) - p).length() {
+                        break;
+                    }
+                    t = next;
+                }
+                t
+            }
+            Curve::Traced(ref c) => c.param_of(p),
         }
+    }
+
+    /// What the stretch between two parameters measures in an exported
+    /// curve: its length for a traced curve, else the difference.
+    fn span(&self, a: f64, b: f64) -> f64 {
+        if !matches!(self, Curve::Traced(_)) {
+            return (b - a).abs();
+        }
+        let (m, h) = ((a + b) / 2.0, (b - a) / 2.0);
+        let speed = |x: f64| self.derivative_at(m + x * h).length();
+        // 4-point Gauss–Legendre: the curve turns by a few degrees at most.
+        let pair = |x: f64, w: f64| w * (speed(-x) + speed(x));
+        h.abs() * (pair(0.339_981_043_584_856_3, 0.652_145_154_862_546_1) + pair(0.861_136_311_594_052_6, 0.347_854_845_137_453_85))
+    }
+
+    /// The stretch t0..t1 as a smooth piecewise cubic within `tol` of the
+    /// curve. A traced curve's parameter becomes its length.
+    pub fn cubic(&self, t0: f64, t1: f64, tol: f64) -> CubicJoints {
+        let list = |p: Vec3| [p.x, p.y, p.z];
+        let joint = |t: f64| {
+            let d = self.derivative_at(t);
+            (list(self.point_at(t)), list(if matches!(self, Curve::Traced(_)) { d.normalize() } else { d }))
+        };
+        let (p, d) = joint(t0);
+        let mut out = vec![(0.0, p, d)];
+        let mut from = t0;
+        let mut ahead: Vec<(f64, u32)> = trim::all_steps(self, t0, t1).into_iter().skip(1).map(|t| (t, 0)).rev().collect();
+        while let Some((t, depth)) = ahead.pop() {
+            let (x, p, dp) = out[out.len() - 1];
+            let (q, dq) = joint(t);
+            let (width, m) = (self.span(from, t), (from + t) / 2.0);
+            let [a, b, c] = trim::hermite(p, dp, q, dq, width, 0.5);
+            let off = Vec3::new(a, b, c) - self.point_at(m);
+            let along = self.derivative_at(m).normalize();
+            if (off - along * off.dot(along)).length() > tol && depth < 10 {
+                ahead.extend([(t, depth + 1), (m, depth + 1)]);
+                continue;
+            }
+            out.push((x + width, q, dq));
+            from = t;
+        }
+        out
     }
 
     pub fn distance(&self, p: Vec3) -> f64 {
@@ -212,20 +318,72 @@ impl Surface {
     }
 
     pub fn distance(&self, p: Vec3) -> f64 {
+        self.signed_distance(p).abs()
+    }
+
+    /// Distance from the surface, negative on the side its normal points away
+    /// from.
+    pub fn signed_distance(&self, p: Vec3) -> f64 {
         let Some((o, a, _)) = self.revolution() else {
             let Surface::Plane { origin, normal } = *self else { unreachable!() };
-            return (p - origin).dot(normal).abs();
+            return (p - origin).dot(normal);
         };
         let d = p - o;
         let h = d.dot(a);
         let rho = (d - a * h).length();
         match *self {
-            Surface::Cylinder { radius, .. } => (rho - radius).abs(),
+            Surface::Cylinder { radius, .. } => rho - radius,
             // Measured square to the cone's straight generating line.
-            Surface::Cone { radius, semi_angle, .. } => (rho - radius - h * semi_angle.tan()).abs() * semi_angle.cos(),
-            Surface::Sphere { radius, .. } => (rho.hypot(h) - radius).abs(),
-            Surface::Torus { major_radius, minor_radius, .. } => ((rho - major_radius).hypot(h) - minor_radius).abs(),
+            Surface::Cone { radius, semi_angle, .. } => (rho - radius - h * semi_angle.tan()) * semi_angle.cos(),
+            Surface::Sphere { radius, .. } => rho.hypot(h) - radius,
+            Surface::Torus { major_radius, minor_radius, .. } => (rho - major_radius).hypot(h) - minor_radius,
             Surface::Plane { .. } => unreachable!(),
+        }
+    }
+
+    /// The surface's own unit normal at the surface point nearest to `p`.
+    pub fn normal_at(&self, p: Vec3) -> Vec3 {
+        let Some((o, a, x)) = self.revolution() else {
+            let Surface::Plane { normal, .. } = *self else { unreachable!() };
+            return normal;
+        };
+        let d = p - o;
+        let radial = d - a * d.dot(a);
+        let rho = radial.length();
+        let r = if rho > 0.0 { radial * (1.0 / rho) } else { x };
+        let (_, drho, _, dh) = self.profile(self.uv_of(p)[1]);
+        let n = r * dh - a * drho;
+        n * (1.0 / n.length())
+    }
+
+    /// Which of u and v are angles, repeating every full turn.
+    pub(crate) fn turns(&self) -> [bool; 2] {
+        match self {
+            Surface::Plane { .. } => [false, false],
+            Surface::Torus { .. } => [true, true],
+            _ => [true, false],
+        }
+    }
+
+    /// One unit of v as a length (along a cone, as a height).
+    pub(crate) fn v_scale(&self) -> f64 {
+        match *self {
+            Surface::Sphere { radius, .. } => radius,
+            Surface::Torus { minor_radius, .. } => minor_radius,
+            _ => 1.0,
+        }
+    }
+
+    /// At least the greatest curvature near the surface point nearest to `p`.
+    pub(crate) fn curvature(&self, p: Vec3) -> f64 {
+        match *self {
+            Surface::Plane { .. } => 0.0,
+            Surface::Cylinder { radius, .. } | Surface::Sphere { radius, .. } => 1.0 / radius,
+            Surface::Cone { origin, axis, .. } => {
+                let d = p - origin;
+                1.0 / (d - axis * d.dot(axis)).length().max(1e-300)
+            }
+            Surface::Torus { major_radius, minor_radius, .. } => 1.0 / minor_radius.min(major_radius - minor_radius),
         }
     }
 }
@@ -326,17 +484,18 @@ impl Brep {
     }
 
     /// Parameter interval (t0, t1), t0 < t1, of an edge on its curve. A
-    /// closed edge (start == end) is one full turn of its circle.
+    /// closed edge (start == end) is one full turn of its curve. An arc's
+    /// interval ends in (0, 2π], as BrepArray wants (BA_630), so it may start
+    /// below zero.
     pub fn edge_range(&self, e: EdgeId) -> (f64, f64) {
         let edge = &self.edges[e.0];
         let t0 = edge.curve.param_of(self.point(edge.start));
         let t1 = edge.curve.param_of(self.point(edge.end));
-        match edge.curve {
-            Curve::Line { .. } => (t0, t1),
-            Curve::Circle { .. } if edge.start == edge.end => (t0, t0 + TAU),
-            // An arc runs forward from t0, so t1 must come after it.
-            Curve::Circle { .. } => (t0, t0 + (t1 - t0).rem_euclid(TAU)),
-        }
+        let Some(turn) = edge.curve.period() else { return (t0, t1) };
+        // An arc runs forward from t0, so t1 must come after it.
+        let t1 = t0 + if edge.start == edge.end { turn } else { (t1 - t0).rem_euclid(turn) };
+        let by = if t1 > turn + 1e-9 { turn } else if t1 < -1e-9 { -turn } else { 0.0 };
+        (t0 - by, t1 - by)
     }
 }
 
@@ -416,6 +575,53 @@ impl Brep {
     pub fn add_shell(&mut self, faces: Vec<FaceId>) -> ShellId {
         self.shells.push(Shell { faces });
         ShellId(self.shells.len() - 1)
+    }
+
+    /// The solid turned by `angle` radians round the line through `center`
+    /// along `axis`, counter-clockwise seen against the axis.
+    pub fn rotated(&self, center: Vec3, axis: Vec3, angle: f64) -> Brep {
+        let k = axis.normalize();
+        // Exact at quarter turns, so that flat faces stay exactly in line.
+        let exact = |x: f64| if (x - x.round()).abs() < 1e-15 { x.round() } else { x };
+        let (cos, sin) = (exact(angle.cos()), exact(angle.sin()));
+        let turn = |d: Vec3| d * cos + k.cross(d) * sin + k * (k.dot(d) * (1.0 - cos));
+        self.carried(&turn, &|p| center + turn(p - center))
+    }
+
+    /// The solid moved by `d`.
+    pub fn translated(&self, d: Vec3) -> Brep {
+        self.carried(&|dir| dir, &|p| p + d)
+    }
+
+    /// The solid under a rigid motion: `turn` carries directions, `point`
+    /// carries points.
+    fn carried(&self, turn: &dyn Fn(Vec3) -> Vec3, point: &dyn Fn(Vec3) -> Vec3) -> Brep {
+        let surface = |s: &Surface| {
+            let mut s = s.clone();
+            match &mut s {
+                Surface::Plane { origin, normal } => (*origin, *normal) = (point(*origin), turn(*normal)),
+                Surface::Cylinder { origin, axis, ref_dir, .. }
+                | Surface::Cone { origin, axis, ref_dir, .. }
+                | Surface::Torus { origin, axis, ref_dir, .. }
+                | Surface::Sphere { center: origin, axis, ref_dir, .. } => {
+                    (*origin, *axis, *ref_dir) = (point(*origin), turn(*axis), turn(*ref_dir));
+                }
+            }
+            s
+        };
+        let mut out = self.clone();
+        out.vertices.iter_mut().for_each(|v| v.point = point(v.point));
+        for e in &mut out.edges {
+            match &mut e.curve {
+                Curve::Line { origin, dir } => (*origin, *dir) = (point(*origin), turn(*dir)),
+                Curve::Circle { center, axis, ref_dir, .. } | Curve::Ellipse { center, axis, ref_dir, .. } => {
+                    (*center, *axis, *ref_dir) = (point(*center), turn(*axis), turn(*ref_dir));
+                }
+                Curve::Traced(c) => *c = std::sync::Arc::new(c.carried(point, surface)),
+            }
+        }
+        out.faces.iter_mut().for_each(|f| f.surface = surface(&f.surface));
+        out
     }
 
     /// Extrudes a closed planar profile (lying at z = profile z) straight up
@@ -570,22 +776,17 @@ impl Brep {
         let mut faces = Vec::new();
         for i in 0..n {
             let j = (i + 1) % n;
-            let ([ri, zi], [rj, zj]) = (pts[i], pts[j]);
-            let (dr, dz) = (rj - ri, zj - zi);
             if on_axis(pts[i]) && on_axis(pts[j]) {
                 continue; // on the axis: sweeps no area
             }
             // Every face uses circle i forwards and circle j backwards, so
             // each circle is used once each way by its two faces.
             let (ci, cj) = (circle[i].map(|e| CoEdge { edge: e, forward: true }), circle[j].map(|e| CoEdge { edge: e, forward: false }));
-            if dz.abs() <= TOLERANCE {
-                // A disc or ring. The outward normal is (dz, −dr) in (r, z), so
-                // it faces down when the edge runs outwards.
-                let normal = z * -dr.signum();
-                let (outer, hole) = if ri > rj { (ci, cj) } else { (cj, ci) };
+            if (pts[j][1] - pts[i][1]).abs() <= TOLERANCE {
+                let (outer, hole) = if pts[i][0] > pts[j][0] { (ci, cj) } else { (cj, ci) };
                 let outer = Loop { coedges: vec![outer.expect("the larger circle exists")] };
                 let holes = hole.map(|h| Loop { coedges: vec![h] }).into_iter().collect();
-                faces.push(b.add_face(Surface::Plane { origin: z * zi, normal }, true, outer, holes));
+                faces.push(b.add_face(revolved_surface(pts[i], pts[j]).0, true, outer, holes));
                 continue;
             }
             let (vi, vj) = (vertex[i].expect("corner vertex"), vertex[j].expect("corner vertex"));
@@ -594,23 +795,104 @@ impl Brep {
                 .into_iter()
                 .flatten()
                 .collect();
-            let (surface, v0, v1) = if dr.abs() <= TOLERANCE {
-                let s = Surface::Cylinder { origin: Vec3::new(0.0, 0.0, 0.0), axis: z, ref_dir: x, radius: ri };
-                (s, zi.min(zj), zi.max(zj))
-            } else {
-                // The cone's axis points from its narrow end to its wide end,
-                // so its semi-angle is positive: NVIDIA's validator requires
-                // (0, π/2) (BA_515), although the schema allows (−π/2, π/2).
-                // v runs from 0 at the narrow end.
-                let ((r_narrow, z_narrow), z_wide) = if ri < rj { ((ri, zi), zj) } else { ((rj, zj), zi) };
-                let axis = z * (z_wide - z_narrow).signum();
-                let s = Surface::Cone { origin: z * z_narrow, axis, ref_dir: x, radius: r_narrow, semi_angle: (dr.abs() / dz.abs()).atan() };
-                (s, 0.0, dz.abs())
-            };
-            // The surface normal points away from the axis; the face's points
-            // away from the axis exactly when the edge runs upwards.
-            faces.push(b.add_rect_face(surface, dz > 0.0, Loop { coedges }, [[0.0, v0], [TAU, v1]]));
+            let (surface, sense, v) = revolved_surface(pts[i], pts[j]);
+            let [v0, v1] = v.expect("not flat, so a cylinder or cone");
+            faces.push(b.add_rect_face(surface, sense, Loop { coedges }, [[0.0, v0], [TAU, v1]]));
         }
+        b.add_shell(faces);
+        b
+    }
+
+    /// Revolves a closed polygon by `angle` radians (more than 0, less than a
+    /// full turn; use `revolve` for that) from the XZ plane towards +Y. Points
+    /// are as for `revolve`.
+    ///
+    /// Each profile edge off the axis sweeps out a four-sided face, or a
+    /// three-sided one where an end is on the axis, and the profile itself
+    /// closes the solid at both ends. Edges on the axis are shared by the two
+    /// end faces.
+    pub fn revolve_part(profile: &[[f64; 2]], angle: f64) -> Self {
+        assert!(check_revolve_profile(profile).is_ok(), "invalid revolve profile");
+        assert!(angle > 0.0 && angle < TAU, "angle must be a part of a turn");
+        let mut pts = profile.to_vec();
+        if signed_area_rz(&pts) < 0.0 {
+            pts.reverse(); // counter-clockwise in (r, z): material on the left
+        }
+        let n = pts.len();
+        let on_axis = |i: usize| pts[i][0] <= TOLERANCE;
+        let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let x_end = Vec3::new(angle.cos(), angle.sin(), 0.0);
+
+        let mut b = Brep::new();
+        // Each corner at the start and at the end; the same vertex on the axis.
+        let start: Vec<VertexId> = pts.iter().map(|p| b.add_vertex(x * p[0] + z * p[1])).collect();
+        let end: Vec<VertexId> = (0..n).map(|i| if on_axis(i) { start[i] } else { b.add_vertex(x_end * pts[i][0] + z * pts[i][1]) }).collect();
+        let arc: Vec<Option<EdgeId>> = (0..n)
+            .map(|i| {
+                let circle = Curve::Circle { center: z * pts[i][1], axis: z, ref_dir: x, radius: pts[i][0] };
+                (!on_axis(i)).then(|| b.add_edge(circle, start[i], end[i]))
+            })
+            .collect();
+        // The profile's edges, at the start and at the end.
+        let (start_loop, end_loop) = (b.make_loop(&start), b.make_loop(&end));
+
+        let mut faces = Vec::new();
+        for i in 0..n {
+            let j = (i + 1) % n;
+            if on_axis(i) && on_axis(j) {
+                continue;
+            }
+            let back = |ce: CoEdge| CoEdge { forward: !ce.forward, ..ce };
+            let along = |k: usize, forward| arc[k].map(|edge| CoEdge { edge, forward });
+            // Out along corner i, up the end profile, back along corner j,
+            // down the start profile.
+            let coedges = [along(i, true), Some(end_loop.coedges[i]), along(j, false), Some(back(start_loop.coedges[i]))];
+            let outer = Loop { coedges: coedges.into_iter().flatten().collect() };
+            let (surface, sense, v) = revolved_surface(pts[i], pts[j]);
+            let downward = surface.revolution().is_some_and(|(_, axis, _)| axis.dot(z) < 0.0);
+            faces.push(match v {
+                Some([v0, v1]) => {
+                    // Round an axis pointing down, u runs the other way.
+                    let [u0, u1] = if downward { [TAU - angle, TAU] } else { [0.0, angle] };
+                    b.add_rect_face(surface, sense, outer, [[u0, v0], [u1, v1]])
+                }
+                None => b.add_face(surface, sense, outer, vec![]),
+            });
+        }
+        // The ends: the profile, seen from before the start and after the end.
+        let origin = z * pts[0][1];
+        let out = Vec3::new(0.0, -1.0, 0.0);
+        faces.push(b.add_face(Surface::Plane { origin, normal: out }, true, start_loop, vec![]));
+        let reversed = Loop { coedges: end_loop.coedges.iter().rev().map(|ce| CoEdge { forward: !ce.forward, ..*ce }).collect() };
+        faces.push(b.add_face(Surface::Plane { origin, normal: z.cross(x_end) }, true, reversed, vec![]));
+        b.add_shell(faces);
+        b
+    }
+
+    /// A bent rod: a circle of `minor_radius`, `major_radius` from the
+    /// vertical axis through `center`, revolved round it by `angle` radians
+    /// (less than a full turn) from the XZ plane towards +Y.
+    pub fn make_torus_part(center: Vec3, major_radius: f64, minor_radius: f64, angle: f64) -> Self {
+        assert!(minor_radius > TOLERANCE && major_radius > minor_radius);
+        assert!(angle > 0.0 && angle < TAU, "angle must be a part of a turn");
+        let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let x_end = Vec3::new(angle.cos(), angle.sin(), 0.0);
+        let mut b = Brep::new();
+        // At each end, the tube's circle, turning from outwards to upwards.
+        let [(v0, tube0), (v1, tube1)] = [x, x_end].map(|r| {
+            let v = b.add_vertex(center + r * (major_radius + minor_radius));
+            let circle = Curve::Circle { center: center + r * major_radius, axis: r.cross(z), ref_dir: r, radius: minor_radius };
+            (v, b.add_edge(circle, v, v))
+        });
+        let equator = b.add_edge(Curve::Circle { center, axis: z, ref_dir: x, radius: major_radius + minor_radius }, v0, v1);
+        let ce = |edge, forward| CoEdge { edge, forward };
+        let side = Loop { coedges: vec![ce(equator, true), ce(tube1, true), ce(equator, false), ce(tube0, false)] };
+        let surface = Surface::Torus { origin: center, axis: z, ref_dir: x, major_radius, minor_radius };
+        let faces = vec![
+            b.add_rect_face(surface, true, side, [[0.0, 0.0], [angle, TAU]]),
+            b.add_face(Surface::Plane { origin: center, normal: x.cross(z) }, true, Loop { coedges: vec![ce(tube0, true)] }, vec![]),
+            b.add_face(Surface::Plane { origin: center, normal: z.cross(x_end) }, true, Loop { coedges: vec![ce(tube1, false)] }, vec![]),
+        ];
         b.add_shell(faces);
         b
     }
@@ -652,6 +934,34 @@ impl Brep {
         b.add_shell(vec![face]);
         b
     }
+}
+
+/// The surface an edge from `[r, z]` corner `a` to corner `b` sweeps round the
+/// Z axis, for a profile running counter-clockwise: the surface, whether its
+/// normal points out of the solid, and for a curved one its range of v.
+fn revolved_surface(a: [f64; 2], b: [f64; 2]) -> (Surface, bool, Option<[f64; 2]>) {
+    let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let ([ra, za], [rb, zb]) = (a, b);
+    let (dr, dz) = (rb - ra, zb - za);
+    if dz.abs() <= TOLERANCE {
+        // The outward normal is (dz, −dr) in (r, z), so it faces down when
+        // the edge runs outwards.
+        return (Surface::Plane { origin: z * za, normal: z * -dr.signum() }, true, None);
+    }
+    // A curved surface's normal points away from the axis, and so does the
+    // solid's outside exactly when the edge runs upwards.
+    let sense = dz > 0.0;
+    if dr.abs() <= TOLERANCE {
+        let s = Surface::Cylinder { origin: Vec3::new(0.0, 0.0, 0.0), axis: z, ref_dir: x, radius: ra };
+        return (s, sense, Some([za.min(zb), za.max(zb)]));
+    }
+    // The cone's axis points from its narrow end to its wide end, so its
+    // semi-angle is positive: NVIDIA's validator requires (0, π/2) (BA_515),
+    // although the schema allows (−π/2, π/2). v runs from 0 at the narrow end.
+    let ((r_narrow, z_narrow), z_wide) = if ra < rb { ((ra, za), zb) } else { ((rb, zb), za) };
+    let axis = z * (z_wide - z_narrow).signum();
+    let s = Surface::Cone { origin: z * z_narrow, axis, ref_dir: x, radius: r_narrow, semi_angle: (dr.abs() / dz.abs()).atan() };
+    (s, sense, Some([0.0, dz.abs()]))
 }
 
 /// Twice the signed area of an (r, z) polygon (positive = counter-clockwise).
@@ -933,12 +1243,17 @@ fn signed_area_xy(pts: &[Vec3]) -> f64 {
 // ──────────────────────── Parameter space ───────────────────────
 
 /// A trimming curve in a face's (u, v) parameter space.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UvCurve {
     Line { a: [f64; 2], b: [f64; 2] },
     /// center + radius · (cos t · x + sin t · y) as t goes from t0 to t1
-    /// (backwards when t1 < t0). Only planes have arcs in (u, v).
+    /// (backwards when t1 < t0). Only planes have arcs in (u, v). For an
+    /// ellipse, x and y are its half axes and the radius is 1.
     Arc { center: [f64; 2], radius: f64, x: [f64; 2], y: [f64; 2], t0: f64, t1: f64 },
+    /// A smooth piecewise cubic close to the true curve. Each joint has a
+    /// parameter (from 0 up), a point, and the change of the point per unit
+    /// of the parameter.
+    Cubic(Vec<(f64, [f64; 2], [f64; 2])>),
 }
 
 fn cross_2d(a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -953,18 +1268,25 @@ impl UvCurve {
                 let (cos, sin) = (t.cos(), t.sin());
                 [c[0] + r * (cos * x[0] + sin * y[0]), c[1] + r * (cos * x[1] + sin * y[1])]
             }
+            UvCurve::Cubic(ref c) => {
+                let k = c.partition_point(|j| j.0 <= t).clamp(1, c.len() - 1);
+                let (a, b) = (&c[k - 1], &c[k]);
+                trim::hermite(a.1, a.2, b.1, b.2, b.0 - a.0, (t - a.0) / (b.0 - a.0))
+            }
         }
     }
     pub fn start(&self) -> [f64; 2] {
         match *self {
             UvCurve::Line { a, .. } => a,
             UvCurve::Arc { t0, .. } => self.point_at(t0),
+            UvCurve::Cubic(ref c) => c[0].1,
         }
     }
     pub fn end(&self) -> [f64; 2] {
         match *self {
             UvCurve::Line { b, .. } => b,
             UvCurve::Arc { t1, .. } => self.point_at(t1),
+            UvCurve::Cubic(ref c) => c[c.len() - 1].1,
         }
     }
 
@@ -973,6 +1295,10 @@ impl UvCurve {
         match *self {
             UvCurve::Line { a, b } => UvCurve::Line { a: b, b: a },
             UvCurve::Arc { center, radius, x, y, t0, t1 } => UvCurve::Arc { center, radius, x, y, t0: t1, t1: t0 },
+            UvCurve::Cubic(ref c) => {
+                let end = c[c.len() - 1].0;
+                UvCurve::Cubic(c.iter().rev().map(|&(t, p, d)| (end - t, p, [-d[0], -d[1]])).collect())
+            }
         }
     }
 
@@ -985,17 +1311,7 @@ impl UvCurve {
                 let (s, e) = (self.point_at(t0), self.point_at(t1));
                 0.5 * (cross_2d(center, [e[0] - s[0], e[1] - s[1]]) + radius * radius * (t1 - t0) * cross_2d(x, y))
             }
-        }
-    }
-
-    /// Points along the curve for tessellation, end point excluded.
-    fn samples(&self) -> Vec<[f64; 2]> {
-        match *self {
-            UvCurve::Line { a, .. } => vec![a],
-            UvCurve::Arc { t0, t1, .. } => {
-                let n = segments_for(t1 - t0);
-                (0..n).map(|i| self.point_at(t0 + (t1 - t0) * i as f64 / n as f64)).collect()
-            }
+            UvCurve::Cubic(_) => unreachable!("faces with such edges are measured along the true curve"),
         }
     }
 }
@@ -1044,76 +1360,95 @@ fn revolution_integrals(surface: &Surface, oa: f64, a: f64, b: f64) -> [f64; 3] 
 }
 
 fn segments_for(angle: f64) -> usize {
-    ((angle.abs() / TAU) * SEGMENTS_PER_TURN as f64).ceil().max(1.0) as usize
+    ((angle.abs() / TAU) * SEGMENTS_PER_TURN as f64 - 1e-9).ceil().max(1.0) as usize
 }
 
 impl Brep {
-    /// A face's loops in its own (u, v) parameter space, outer loop first,
-    /// each curve in its coedge's direction. Angles jump by a full turn
-    /// across a seam, so loops of trimmed faces close in (u, v) too. (A face
-    /// with `uv_rect` need not close: a sphere's poles are single points.)
-    pub fn face_uv_loops(&self, face: &Face) -> Vec<Vec<UvCurve>> {
-        // Which parameters are angles, repeating every full turn.
-        let (u_turns, v_turns) = match face.surface {
-            Surface::Plane { .. } => (false, false),
-            Surface::Torus { .. } => (true, true),
-            _ => (true, false),
-        };
-        let shift = |from: f64, to: f64, on: bool| if on { ((to - from) / TAU).round() * TAU } else { 0.0 };
-        std::iter::once(&face.outer)
-            .chain(&face.holes)
-            .map(|lp| {
-                let mut curves: Vec<UvCurve> = lp.coedges.iter().map(|&ce| self.coedge_uv(&face.surface, ce)).collect();
-                // Shift each curve by whole turns so it starts where the
-                // previous one ended. Curved surfaces only have lines in (u, v).
-                for k in 1..curves.len() {
-                    if let (UvCurve::Line { a, b }, prev) = (curves[k], curves[k - 1].end()) {
-                        let (su, sv) = (shift(a[0], prev[0], u_turns), shift(a[1], prev[1], v_turns));
-                        curves[k] = UvCurve::Line { a: [a[0] + su, a[1] + sv], b: [b[0] + su, b[1] + sv] };
-                    }
-                }
-                curves
+    fn arcs(&self, lp: &Loop) -> Vec<trim::Arc> {
+        lp.coedges
+            .iter()
+            .map(|ce| {
+                let (t0, t1) = self.edge_range(ce.edge);
+                trim::Arc { curve: self.edges[ce.edge.0].curve.clone(), t0, t1, forward: ce.forward }
             })
             .collect()
     }
 
-    fn coedge_uv(&self, surface: &Surface, ce: CoEdge) -> UvCurve {
-        let curve = &self.edges[ce.edge.0].curve;
-        let (t0, t1) = self.edge_range(ce.edge);
-        let (ts, te) = if ce.forward { (t0, t1) } else { (t1, t0) };
-        let mid = curve.point_at((ts + te) / 2.0);
-        match (surface, curve) {
-            (Surface::Plane { .. }, Curve::Circle { center, axis, ref_dir, radius }) => {
-                let c = surface.uv_of(*center);
-                let dir = |d: Vec3| {
-                    let q = surface.uv_of(*center + d);
-                    [q[0] - c[0], q[1] - c[1]]
-                };
-                UvCurve::Arc { center: c, radius: *radius, x: dir(*ref_dir), y: dir(axis.cross(*ref_dir)), t0: ts, t1: te }
+    /// A face's loops unrolled into (u, v), the outer loop first and holes
+    /// inside it, with u within −2π..2π where possible. A loop that does not
+    /// close there gives None.
+    fn face_strands(&self, face: &Face) -> Option<Vec<Vec<trim::Strand>>> {
+        let s = &face.surface;
+        let mut loops = std::iter::once(&face.outer)
+            .chain(&face.holes)
+            .map(|lp| trim::unroll(s, face.sense, &self.arcs(lp)))
+            .collect::<Option<Vec<_>>>()?;
+        let (outer, holes) = loops.split_first_mut()?;
+        for hole in holes {
+            trim::move_into(s, outer, hole);
+        }
+        for k in (0..2).filter(|&k| s.turns()[k]) {
+            let top = loops[0].iter().flat_map(|c| &c.uv).map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max);
+            let by = ((top / TAU - 1e-9).ceil() - 1.0) * TAU;
+            if by != 0.0 {
+                loops.iter_mut().flatten().for_each(|c| c.shift(if k == 0 { [-by, 0.0] } else { [0.0, -by] }));
             }
-            (Surface::Plane { .. }, Curve::Line { .. }) => {
-                UvCurve::Line { a: surface.uv_of(curve.point_at(ts)), b: surface.uv_of(curve.point_at(te)) }
-            }
-            (_, Curve::Circle { .. }) => {
-                // On a surface of revolution a circle is a parallel (u moves)
-                // or a meridian of a sphere or torus (v moves), at one radian
-                // per radian of t. Measure which way at the midpoint: a pole's
-                // u is undefined, so the ends would not do.
-                let m = surface.uv_of(mid);
-                // A small step the way the coedge runs.
-                let q = surface.uv_of(curve.point_at((ts + te) / 2.0 + 1e-6 * (te - ts).signum()));
-                let wrap = |d: f64| d - (d / TAU).round() * TAU;
-                let dir = [(wrap(q[0] - m[0]) / 1e-6).round(), (wrap(q[1] - m[1]) / 1e-6).round()];
-                let half = (te - ts).abs() / 2.0;
-                UvCurve::Line { a: [m[0] - dir[0] * half, m[1] - dir[1] * half], b: [m[0] + dir[0] * half, m[1] + dir[1] * half] }
-            }
-            (_, Curve::Line { .. }) => {
-                // A straight line on a surface of revolution runs along the
-                // axis at one u; take u from the midpoint, as a cone's tip has none.
-                let u = surface.uv_of(mid)[0];
-                let (a, b) = (surface.uv_of(curve.point_at(ts)), surface.uv_of(curve.point_at(te)));
-                UvCurve::Line { a: [u, a[1]], b: [u, b[1]] }
-            }
+        }
+        Some(loops)
+    }
+
+    /// A face's loops in its own (u, v) parameter space, outer loop first,
+    /// each curve in its coedge's direction. Angles jump by a full turn
+    /// across a seam, so loops close in (u, v) too, except at a sphere's pole
+    /// or a cone's tip, where every u is one point. Lines and circles that
+    /// keep u or v constant are exact lines; on a curved surface, others are
+    /// cubics within `CUBIC_TOLERANCE` times the edge's size of the true curve.
+    pub fn face_uv_loops(&self, face: &Face) -> Vec<Vec<UvCurve>> {
+        let Surface::Plane { .. } = face.surface else {
+            let loops = self.face_strands(face).unwrap_or_default();
+            return loops
+                .iter()
+                .map(|lp| {
+                    lp.iter()
+                        .map(|c| match c.as_line() {
+                            Some((a, b)) => UvCurve::Line { a, b },
+                            None => UvCurve::Cubic(c.spline(&face.surface, CUBIC_TOLERANCE * c.size())),
+                        })
+                        .collect()
+                })
+                .collect();
+        };
+        std::iter::once(&face.outer)
+            .chain(&face.holes)
+            .map(|lp| self.arcs(lp).iter().map(|a| plane_uv(&face.surface, a)).collect())
+            .collect()
+    }
+}
+
+/// How close cubic approximations in (u, v) and of traced edges are to the
+/// true curve, as a part of the edge's size.
+pub const CUBIC_TOLERANCE: f64 = 1e-8;
+
+/// An arc in a plane's (u, v).
+fn plane_uv(plane: &Surface, a: &trim::Arc) -> UvCurve {
+    let (ts, te) = (a.at(0.0), a.at(1.0));
+    let round = |center: Vec3, radius: f64, x: Vec3, y: Vec3| {
+        let c = plane.uv_of(center);
+        let dir = |d: Vec3| {
+            let q = plane.uv_of(center + d);
+            [q[0] - c[0], q[1] - c[1]]
+        };
+        UvCurve::Arc { center: c, radius, x: dir(x), y: dir(y), t0: ts, t1: te }
+    };
+    match a.curve {
+        Curve::Line { .. } => UvCurve::Line { a: plane.uv_of(a.point(0.0)), b: plane.uv_of(a.point(1.0)) },
+        Curve::Circle { center, axis, ref_dir, radius } => round(center, radius, ref_dir, axis.cross(ref_dir)),
+        Curve::Ellipse { center, axis, ref_dir, x_radius, y_radius } => {
+            round(center, 1.0, ref_dir * x_radius, axis.cross(ref_dir) * y_radius)
+        }
+        Curve::Traced(_) => {
+            let c = trim::Strand::new(plane, a);
+            UvCurve::Cubic(c.spline(plane, CUBIC_TOLERANCE * c.size()))
         }
     }
 }
@@ -1127,6 +1462,12 @@ pub enum BrepError {
     EdgeSameDirection { edge: EdgeId },
     /// An edge of the face leaves the face's surface.
     OffSurface { face: FaceId, deviation: f64 },
+    /// An edge of a `uv_rect` face lies outside that rectangle, so the face
+    /// covers the wrong part of its surface.
+    OutsideRect { face: FaceId },
+    /// A loop of a curved face runs round the surface's axis with no seam to
+    /// cut the face open, so it encloses no area in (u, v).
+    MissingSeam { face: FaceId },
     /// An edge's end vertices are not on its curve.
     OffCurve { edge: EdgeId, deviation: f64 },
     /// V − E + F − H of a shell is odd or above 2, so it cannot be one closed
@@ -1167,6 +1508,26 @@ impl Brep {
         (0..self.shells.len()).map(|s| self.shell_genus(ShellId(s))).sum()
     }
 
+    /// Whether the edges of a `uv_rect` face lie in its rectangle. Volume and
+    /// area cannot tell: a patch on the wrong side of the axis has the same.
+    fn edges_in_rect(&self, face: &Face) -> bool {
+        let Some([lo, hi]) = face.uv_rect else { return true };
+        let inside = |x: f64, k: usize, turns: bool| {
+            let x = if turns { lo[k] - 1e-6 + (x - lo[k] + 1e-6).rem_euclid(TAU) } else { x };
+            (lo[k] - 1e-6..=hi[k] + 1e-6).contains(&x)
+        };
+        face.outer.coedges.iter().all(|ce| {
+            let (t0, t1) = self.edge_range(ce.edge);
+            (0..=4).all(|k| {
+                let p = self.edges[ce.edge.0].curve.point_at(t0 + (t1 - t0) * k as f64 / 4.0);
+                let [u, v] = face.surface.uv_of(p);
+                // At a pole or a cone's tip every u is the same point.
+                let no_u = face.surface.profile(v).0.abs() <= GEOMETRY_TOLERANCE;
+                (no_u || inside(u, 0, true)) && inside(v, 1, matches!(face.surface, Surface::Torus { .. }))
+            })
+        })
+    }
+
     /// Checks that the B-rep is a valid closed (watertight) solid.
     pub fn validate(&self) -> Result<(), Vec<BrepError>> {
         let mut errors = Vec::new();
@@ -1204,6 +1565,13 @@ impl Brep {
                 if deviation > GEOMETRY_TOLERANCE {
                     errors.push(BrepError::OffSurface { face: fid, deviation });
                 }
+            }
+            let curved = !matches!(face.surface, Surface::Plane { .. });
+            if curved && face.uv_rect.is_none() && self.face_strands(face).is_none() {
+                errors.push(BrepError::MissingSeam { face: fid });
+            }
+            if !self.edges_in_rect(face) {
+                errors.push(BrepError::OutsideRect { face: fid });
             }
         }
 
@@ -1253,12 +1621,11 @@ impl Brep {
     /// The triangles of one face; see `tessellate`.
     pub fn tessellate_face(&self, face: &Face) -> Vec<[Vec3; 3]> {
         if let Surface::Plane { normal, .. } = face.surface {
-            let rings: Vec<Vec<Vec3>> = self
-                .face_uv_loops(face)
-                .iter()
-                .map(|lp| lp.iter().flat_map(UvCurve::samples).map(|[u, v]| face.surface.point_at(u, v)).collect())
-                .collect();
+            let rings: Vec<Vec<Vec3>> = std::iter::once(&face.outer).chain(&face.holes).map(|lp| self.loop_steps(lp)).collect();
             return triangulate_planar(&rings, if face.sense { normal } else { -normal });
+        }
+        if !self.fits_grid(face) {
+            return self.tessellate_trimmed(face);
         }
         // Curved faces: a grid over their (u, v) rectangle. Only spheres and
         // tori curve along v.
@@ -1285,11 +1652,118 @@ impl Brep {
         tris
     }
 
+    /// The points at which a loop's edges are drawn. Faces that share an edge
+    /// get the very same points.
+    fn loop_steps(&self, lp: &Loop) -> Vec<Vec3> {
+        lp.coedges
+            .iter()
+            .flat_map(|&ce| {
+                let (t0, t1) = self.edge_range(ce.edge);
+                let mut ts = trim::steps(&self.edges[ce.edge.0].curve, t0, t1);
+                if !ce.forward {
+                    ts.reverse();
+                }
+                let start = self.point(self.coedge_vertices(ce).0);
+                let inner: Vec<Vec3> = ts[1..ts.len() - 1].iter().map(|&t| self.edges[ce.edge.0].curve.point_at(t)).collect();
+                std::iter::once(start).chain(inner)
+            })
+            .collect()
+    }
+
+    /// Whether the plain grid over a face's rectangle ends in the points at
+    /// which its edges are drawn: each side must be a single edge.
+    fn fits_grid(&self, face: &Face) -> bool {
+        let Some([lo, hi]) = face.uv_rect else { return false };
+        let parallels = [lo[1], hi[1]].iter().filter(|&&v| face.surface.profile(v).0.abs() > GEOMETRY_TOLERANCE).count();
+        face.outer.coedges.len() == parallels + 2
+    }
+
+    /// Triangles of a curved face with any outline: its outline in (u, v) is
+    /// cut into triangles, which then get extra points where the surface
+    /// curves both ways, and are rearranged to lie close to it.
+    fn tessellate_trimmed(&self, face: &Face) -> Vec<[Vec3; 3]> {
+        let s = &face.surface;
+        let Some(loops) = self.face_strands(face) else { return vec![] };
+        // Lengths in place of angles. Where the surface is straight along v,
+        // v counts less, so that triangles are narrow the way it curves.
+        let bent = matches!(s, Surface::Sphere { .. } | Surface::Torus { .. });
+        let all = || loops.iter().flatten().flat_map(|c| &c.uv);
+        let range = |k: usize| all().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p[k]), hi.max(p[k])));
+        let ((u0, u1), (v0, v1)) = (range(0), range(1));
+        let scale = if bent { [s.profile(0.0).0, s.v_scale()] } else { [1.0, 0.1 / (v1 - v0).max(1e-300)] };
+        let flip = if face.sense { 1.0 } else { -1.0 };
+        let flat = |p: &P2| [p[0] * scale[0] * flip, p[1] * scale[1]];
+        let (mut points, mut places, mut rings): (Vec<Vec3>, Vec<P2>, Vec<Vec<usize>>) = (vec![], vec![], vec![]);
+        for (strands, lp) in loops.iter().zip(std::iter::once(&face.outer).chain(&face.holes)) {
+            let first = points.len();
+            for (c, &ce) in strands.iter().zip(&lp.coedges) {
+                let at: Vec<usize> = (0..c.t.len()).filter(|&i| c.step[i]).collect();
+                for (i, &k) in at[..at.len() - 1].iter().enumerate() {
+                    points.push(if i == 0 { self.point(self.coedge_vertices(ce).0) } else { c.curve.point_at(c.t[k]) });
+                    places.push(flat(&c.uv[k]));
+                }
+                // At a pole the next edge starts at another u.
+                let end = c.uv[c.uv.len() - 1];
+                if s.profile(end[1]).0.abs() <= GEOMETRY_TOLERANCE {
+                    points.push(self.point(self.coedge_vertices(ce).1));
+                    places.push(flat(&end));
+                }
+            }
+            rings.push((first..points.len()).collect());
+        }
+        let outline = points.len();
+        let mut triangles = triangulate_rings(&places, &rings);
+        if bent {
+            // A grid of points as close as those of the edges.
+            let step = TAU / SEGMENTS_PER_TURN as f64;
+            let rows = ((v1 - v0) / step).ceil().max(1.0);
+            let clear = 0.5 * step * scale[1].min(scale[0]);
+            for j in 0..rows as usize {
+                let v = v0 + (v1 - v0) * (j as f64 + 0.5) / rows;
+                let cols = ((u1 - u0) / step * (s.profile(v).0 / scale[0]).clamp(0.05, 1.0)).ceil().max(1.0);
+                for i in 0..cols as usize {
+                    let u = u0 + (u1 - u0) * (i as f64 + if j % 2 == 0 { 0.25 } else { 0.75 }) / cols;
+                    // A little off the row: a point on an edge between two
+                    // others fits into no triangle.
+                    let v = v + (v1 - v0) / rows * 0.05 * ((7 * i + 3 * j) % 5) as f64;
+                    let q = flat(&[u, v]);
+                    let crowded = (0..outline).any(|k| dist_2d(places[k], q) < clear);
+                    if !crowded && insert_point(&places, &mut triangles, q, places.len()) {
+                        places.push(q);
+                        points.push(s.point_at(u, v));
+                    }
+                }
+            }
+        }
+        // An edge is as bad as it strays from the surface, then as it is long.
+        let size = points.iter().map(|&p| (p - points[0]).length()).fold(TOLERANCE, f64::max);
+        let cost = |a: usize, b: usize| {
+            let (p, q) = (points[a], points[b]);
+            s.distance((p + q) * 0.5) + 1e-3 * (q - p).dot(q - p) / size
+        };
+        // First avoid small angles (Lawson's way to a Delaunay
+        // triangulation): alone, the second rule can get stuck.
+        make_regular(&places, &mut triangles, &|[a, b, c, d]| {
+            let corner = |p: usize, q: usize, r: usize| {
+                let (p, q, r) = (places[p], places[q], places[r]);
+                cross2(p, q, r).atan2((q[0] - p[0]) * (r[0] - p[0]) + (q[1] - p[1]) * (r[1] - p[1]))
+            };
+            corner(c, a, b) + corner(d, b, a) > std::f64::consts::PI + 1e-9
+        });
+        make_regular(&places, &mut triangles, &|[a, b, c, d]| cost(c, d) < cost(a, b) * (1.0 - 1e-9));
+        triangles
+            .into_iter()
+            .map(|t| t.map(|i| points[i]))
+            // Skip the slivers that collapse at a pole or a cone's tip.
+            .filter(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0])
+            .collect()
+    }
+
     /// A curved face's (u, v) rectangle: `uv_rect`, or the bounds of its loops.
     fn face_rect(&self, face: &Face) -> [[f64; 2]; 2] {
         face.uv_rect.unwrap_or_else(|| {
             let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-            for p in self.face_uv_loops(face).iter().flatten().flat_map(|c| [c.start(), c.end()]) {
+            for p in self.face_strands(face).iter().flatten().flatten().flat_map(|c| &c.uv) {
                 lo = [lo[0].min(p[0]), lo[1].min(p[1])];
                 hi = [hi[0].max(p[0]), hi[1].max(p[1])];
             }
@@ -1312,7 +1786,14 @@ impl Brep {
     fn face_area_volume(&self, face: &Face) -> (f64, f64) {
         let Some((o, a, x)) = face.surface.revolution() else {
             let Surface::Plane { origin, normal } = face.surface else { unreachable!() };
-            let area: f64 = self.face_uv_loops(face).iter().flatten().map(UvCurve::area_term).sum();
+            let arcs: Vec<trim::Arc> = std::iter::once(&face.outer).chain(&face.holes).flat_map(|lp| self.arcs(lp)).collect();
+            let area: f64 = if arcs.iter().any(|a| matches!(a.curve, Curve::Traced(_))) {
+                let strands: Vec<trim::Strand> = arcs.iter().map(|a| trim::Strand::new(&face.surface, a)).collect();
+                let [area] = trim::integral(&face.surface, strands.iter(), &|p| [p[0]]);
+                area
+            } else {
+                arcs.iter().map(|a| plane_uv(&face.surface, a).area_term()).sum()
+            };
             return (area.abs(), origin.dot(normal) * area / 3.0);
         };
         let y = a.cross(x);
@@ -1326,23 +1807,20 @@ impl Brep {
             let sign = if face.sense { 1.0 } else { -1.0 };
             return (((u1 - u0) * q3).abs(), sign * flux / 3.0);
         }
-        // A trimmed face: Green's theorem round its loops, which run along
-        // u = const (meridians) or v = const (parallels, which add nothing).
-        // Loops run counter-clockwise in (u, v) exactly when N points out of
-        // the solid, so the sign takes care of itself.
-        let (mut area, mut flux) = (0.0, 0.0);
-        for c in self.face_uv_loops(face).iter().flatten() {
-            let ([ua, va], [ub, vb]) = (c.start(), c.end());
-            let u = (ua + ub) / 2.0; // exact for meridians, where ua == ub
-            let [q1, q2, q3] = q(va, vb);
-            flux += s(u) * q1 + u * q2;
-            area += u * q3;
-        }
+        // A trimmed face: Green's theorem round its loops, ∬ f dA = ∮ F dv with
+        // F the integral of f over u. Loops run counter-clockwise in (u, v)
+        // exactly when N points out of the solid, so the sign takes care of
+        // itself.
+        let Some(loops) = self.face_strands(face) else { return (0.0, 0.0) };
+        let [area, flux] = trim::integral(&face.surface, loops.iter().flatten(), &|[u, v]| {
+            let (rho, drho, h, dh) = face.surface.profile(v);
+            [u * rho * drho.hypot(dh), s(u) * rho * dh + u * (rho * rho * dh - rho * drho * (o.dot(a) + h))]
+        });
         (area.abs(), flux / 3.0)
     }
 
-    /// Enclosed volume: exact for planes, cylinders and cones, to rounding
-    /// for spheres and tori.
+    /// Enclosed volume: in closed form for planes, cylinders and cones with
+    /// simple outlines, else to rounding by numerical integration.
     pub fn volume(&self) -> f64 {
         self.faces.iter().map(|f| self.face_area_volume(f).1).sum()
     }
@@ -1369,18 +1847,69 @@ impl Brep {
             }
         }
         for (i, e) in self.edges.iter().enumerate() {
-            if let Curve::Circle { axis, ref_dir, .. } = e.curve {
-                // Coordinate k of a circle is extreme where tan t = y_k / x_k.
-                let ((t0, t1), y) = (self.edge_range(EdgeId(i)), axis.cross(ref_dir));
-                for k in 0..3 {
-                    for t in angles_in(c(y, k).atan2(c(ref_dir, k)), t0, t1) {
-                        add(k, c(e.curve.point_at(t), k));
+            let (t0, t1) = self.edge_range(EdgeId(i));
+            let (x, y) = match e.curve {
+                Curve::Line { .. } => continue,
+                Curve::Circle { axis, ref_dir, .. } => (ref_dir, axis.cross(ref_dir)),
+                Curve::Ellipse { axis, ref_dir, x_radius, y_radius, .. } => (ref_dir * x_radius, axis.cross(ref_dir) * y_radius),
+                Curve::Traced(_) => {
+                    for w in trim::all_steps(&e.curve, t0, t1).windows(2) {
+                        for k in 0..3 {
+                            let rate = |t: f64| c(e.curve.derivative_at(t), k);
+                            let (mut lo, mut hi) = (w[0], w[1]);
+                            add(k, c(e.curve.point_at(lo), k));
+                            let rising = rate(lo) > 0.0;
+                            if rising == (rate(hi) > 0.0) {
+                                continue;
+                            }
+                            for _ in 0..40 {
+                                let m = (lo + hi) / 2.0;
+                                if (rate(m) > 0.0) == rising { lo = m } else { hi = m }
+                            }
+                            add(k, c(e.curve.point_at(lo), k));
+                        }
                     }
+                    continue;
+                }
+            };
+            // Coordinate k is extreme where tan t = y_k / x_k.
+            for k in 0..3 {
+                for t in angles_in(c(y, k).atan2(c(x, k)), t0, t1) {
+                    add(k, c(e.curve.point_at(t), k));
                 }
             }
         }
         for face in &self.faces {
-            let Some((o, a, _)) = face.surface.revolution() else { continue };
+            let Some((o, a, x)) = face.surface.revolution() else { continue };
+            if face.uv_rect.is_none() {
+                // Only spheres and tori can reach past their edges, where
+                // their normal is along an axis.
+                if !matches!(face.surface, Surface::Sphere { .. } | Surface::Torus { .. }) {
+                    continue;
+                }
+                let arcs: Vec<trim::Arc> = std::iter::once(&face.outer).chain(&face.holes).flat_map(|lp| self.arcs(lp)).collect();
+                let arcs = trim::without_seams(&arcs, TOLERANCE);
+                let normal = trim::outward(&face.surface, face.sense);
+                for (k, e) in [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)].into_iter().enumerate() {
+                    let (up, out) = (e.dot(a), e - a * e.dot(a));
+                    let turns: Vec<f64> = if out.length() < 1e-9 {
+                        (0..256).map(|i| i as f64 * TAU / 256.0).collect()
+                    } else {
+                        vec![out.dot(a.cross(x)).atan2(out.dot(x))]
+                    };
+                    for u in turns.iter().flat_map(|u| [*u, u + std::f64::consts::PI]) {
+                        let r = x * u.cos() + a.cross(x) * u.sin();
+                        let v = up.atan2(e.dot(r));
+                        for v in [v, v + std::f64::consts::PI] {
+                            let p = face.surface.point_at(u, v);
+                            if trim::place_among(arcs.iter(), &normal, p, TOLERANCE) == trim::Place::In {
+                                add(k, c(p, k));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let [[u0, v0], [u1, v1]] = self.face_rect(face);
             if u1 - u0 < TAU - 1e-9 {
                 for p in self.tessellate_face_grid(face) {
@@ -1451,11 +1980,9 @@ fn in_triangle(p: P2, a: P2, b: P2, c: P2) -> bool {
     !(d.iter().any(|&x| x < 0.0) && d.iter().any(|&x| x > 0.0))
 }
 
-/// Triangulates a planar polygon with holes by ear clipping. `rings[0]` is
-/// the outer loop (counter-clockwise around `normal`), the rest are holes
-/// (clockwise). Each hole is first joined to the boundary by a two-way
-/// "bridge" edge, which turns the face into one simple polygon (D. Eberly,
-/// "Triangulation by Ear Clipping").
+/// Triangulates a planar polygon with holes; see `triangulate_rings`.
+/// `rings[0]` is the outer loop (counter-clockwise around `normal`), the rest
+/// are holes (clockwise).
 fn triangulate_planar(rings: &[Vec<Vec3>], normal: Vec3) -> Vec<[Vec3; 3]> {
     // (u, v, normal) is right-handed, so counter-clockwise around the normal
     // stays counter-clockwise in 2D.
@@ -1464,21 +1991,30 @@ fn triangulate_planar(rings: &[Vec<Vec3>], normal: Vec3) -> Vec<[Vec3; 3]> {
     let v = normal.cross(u);
     let pts3: Vec<Vec3> = rings.concat();
     let pts: Vec<P2> = pts3.iter().map(|p| [p.dot(u), p.dot(v)]).collect();
-
-    let mut ranges = Vec::new();
     let mut start = 0;
-    for r in rings {
-        ranges.push(start..start + r.len());
-        start += r.len();
-    }
-    let mut poly: Vec<usize> = ranges[0].clone().collect();
+    let ranges: Vec<Vec<usize>> = rings
+        .iter()
+        .map(|r| {
+            start += r.len();
+            (start - r.len()..start).collect()
+        })
+        .collect();
+    triangulate_rings(&pts, &ranges).into_iter().map(|t| t.map(|i| pts3[i])).collect()
+}
+
+/// Triangulates a polygon with holes by ear clipping. `rings[0]` is the outer
+/// loop, counter-clockwise, the rest are holes, clockwise. Each hole is first
+/// joined to the boundary by a two-way "bridge" edge, which turns the face
+/// into one simple polygon (D. Eberly, "Triangulation by Ear Clipping").
+fn triangulate_rings(pts: &[P2], rings: &[Vec<usize>]) -> Vec<[usize; 3]> {
+    let mut poly: Vec<usize> = rings[0].clone();
     // Right-most holes first, so a bridge never crosses a hole not yet merged.
-    let mut holes: Vec<Vec<usize>> = ranges[1..].iter().map(|r| r.clone().collect()).collect();
+    let mut holes: Vec<Vec<usize>> = rings[1..].to_vec();
     let max_x = |h: &Vec<usize>| h.iter().map(|&i| pts[i][0]).fold(f64::NEG_INFINITY, f64::max);
     holes.sort_by(|a, b| max_x(b).total_cmp(&max_x(a)));
     for hole in holes {
         let m = (0..hole.len()).max_by(|&a, &b| pts[hole[a]][0].total_cmp(&pts[hole[b]][0])).unwrap();
-        let Some(k) = bridge_target(&pts, &poly, pts[hole[m]]) else { continue };
+        let Some(k) = bridge_target(pts, &poly, pts[hole[m]]) else { continue };
         // … P, M, hole …, M, P, … : out along the bridge, round the hole, back.
         let mut merged = Vec::with_capacity(poly.len() + hole.len() + 2);
         merged.extend_from_slice(&poly[..=k]);
@@ -1486,7 +2022,59 @@ fn triangulate_planar(rings: &[Vec<Vec3>], normal: Vec3) -> Vec<[Vec3; 3]> {
         merged.extend_from_slice(&poly[k..]);
         poly = merged;
     }
-    ear_clip(&pts, poly).into_iter().map(|[a, b, c]| [pts3[a], pts3[b], pts3[c]]).collect()
+    ear_clip(pts, poly)
+}
+
+/// Puts point `id`, at `q`, into the triangle that holds it, which becomes
+/// three. False if it is in none, or on an edge.
+fn insert_point(pts: &[P2], triangles: &mut Vec<[usize; 3]>, q: P2, id: usize) -> bool {
+    let home = triangles.iter().position(|&[a, b, c]| {
+        let (a, b, c) = (pts[a], pts[b], pts[c]);
+        let least = 1e-6 * cross2(a, b, c);
+        cross2(a, b, q) > least && cross2(b, c, q) > least && cross2(c, a, q) > least
+    });
+    let Some(k) = home else { return false };
+    let [a, b, c] = triangles[k];
+    triangles[k] = [a, b, id];
+    triangles.extend([[b, c, id], [c, a, id]]);
+    true
+}
+
+/// Swaps the shared edge of pairs of triangles wherever the other diagonal is
+/// better, until none is: `better([a, b, c, d])` compares c–d with a–b. The outline stays: its edges have a triangle
+/// on one side only.
+fn make_regular(pts: &[P2], triangles: &mut [[usize; 3]], better: &dyn Fn([usize; 4]) -> bool) {
+    let mut beside: HashMap<(usize, usize), usize> = HashMap::new();
+    let sides = |t: [usize; 3]| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])];
+    for (i, &t) in triangles.iter().enumerate() {
+        sides(t).into_iter().for_each(|e| { beside.insert(e, i); });
+    }
+    let mut queue: Vec<(usize, usize)> = beside.keys().copied().filter(|e| e.0 < e.1).collect();
+    queue.sort_unstable();
+    let mut left = 50 * triangles.len();
+    while let Some((a, b)) = queue.pop() {
+        let (Some(&i), Some(&j)) = (beside.get(&(a, b)), beside.get(&(b, a))) else { continue };
+        let third = |t: [usize; 3]| t.into_iter().find(|&k| k != a && k != b);
+        let (Some(c), Some(d)) = (third(triangles[i]), third(triangles[j])) else { continue };
+        let (pa, pb, pc, pd) = (pts[a], pts[b], pts[c], pts[d]);
+        // Both new triangles, c d b and d c a, must be the right way round.
+        let least = 1e-9 * (cross2(pa, pb, pc).abs() + cross2(pb, pa, pd).abs());
+        if cross2(pc, pd, pb) <= least || cross2(pd, pc, pa) <= least {
+            continue;
+        }
+        if left == 0 || !better([a, b, c, d]) {
+            continue;
+        }
+        left -= 1;
+        for e in sides(triangles[i]).into_iter().chain(sides(triangles[j])) {
+            beside.remove(&e);
+        }
+        (triangles[i], triangles[j]) = ([c, d, b], [d, c, a]);
+        for k in [i, j] {
+            sides(triangles[k]).into_iter().for_each(|e| { beside.insert(e, k); });
+        }
+        queue.extend([(a, c), (c, b), (b, d), (d, a)]);
+    }
 }
 
 /// Position in `poly` of a vertex that `m`, the right-most point of a hole,
@@ -1707,6 +2295,63 @@ mod tests {
 
     fn approx_rel(a: f64, b: f64, rel: f64) -> bool {
         (a - b).abs() <= rel * b.abs()
+    }
+
+    #[test]
+    fn a_part_turn_holds_its_share_of_the_full_solid() {
+        let profiles: [(&str, &[[f64; 2]]); 4] = [
+            ("cone to its tip", &[[0.0, 0.0], [3.0, 0.0], [0.0, 4.0]]),
+            ("cylinder on the axis", &[[0.0, 0.0], [2.0, 0.0], [2.0, 5.0], [0.0, 5.0]]),
+            ("tube", &[[1.0, 0.0], [3.0, 0.0], [3.0, 2.0], [1.5, 2.5], [1.0, 1.0]]),
+            ("spindle, two tips", &[[0.0, 0.0], [2.0, 1.0], [0.0, 3.0]]),
+        ];
+        for (name, p) in profiles {
+            let full = Brep::revolve(p);
+            let profile_area = signed_area_rz(p).abs() / 2.0;
+            for degrees in [1.0, 90.0, 180.0, 200.0, 359.0] {
+                let angle = f64::to_radians(degrees);
+                let part = Brep::revolve_part(p, angle);
+                part.validate().unwrap_or_else(|e| panic!("{name} {degrees}: {e:?}"));
+                assert_eq!(part.genus(), Some(0), "{name} {degrees}");
+                let share = angle / TAU;
+                assert!(approx_rel(part.volume(), full.volume() * share, 1e-12), "{name} {degrees}: volume {}", part.volume());
+                assert!(approx_rel(part.surface_area(), full.surface_area() * share + 2.0 * profile_area, 1e-12), "{name} {degrees}: area");
+                // The mesh is closed and faces outwards: its volume is close
+                // to the exact one, not its negative.
+                let (_, mesh_volume) = mesh_area_volume(&part);
+                assert!(approx_rel(mesh_volume, part.volume(), 5e-3), "{name} {degrees}: mesh {mesh_volume}, exact {}", part.volume());
+            }
+        }
+    }
+
+    #[test]
+    fn a_patch_on_the_wrong_side_of_the_axis_is_caught() {
+        let mut b = Brep::revolve_part(&[[0.0, 0.0], [3.0, 0.0], [0.0, 4.0]], 1.0);
+        let (f, volume) = (b.faces.iter().position(|f| f.uv_rect.is_some()).unwrap(), b.volume());
+        b.faces[f].uv_rect = Some([[0.0, 0.0], [1.0, 4.0]]); // u runs from 2π − 1 to 2π
+        assert!((b.volume() - volume).abs() < 1e-9, "the volume does not show it");
+        assert_eq!(b.validate(), Err(vec![BrepError::OutsideRect { face: FaceId(f) }]));
+    }
+
+    #[test]
+    fn a_bent_rod_holds_its_share_of_the_torus() {
+        let center = Vec3::new(1.0, -2.0, 0.5);
+        let full = Brep::make_torus(center, 5.0, 1.0);
+        for degrees in [10.0, 90.0, 270.0] {
+            let angle = f64::to_radians(degrees);
+            let part = Brep::make_torus_part(center, 5.0, 1.0, angle);
+            part.validate().unwrap();
+            assert_eq!((part.counts(), part.genus()), ((2, 3, 3), Some(0)));
+            assert!(approx_rel(part.volume(), full.volume() * angle / TAU, 1e-12), "{degrees}: {}", part.volume());
+            assert!(approx_rel(part.surface_area(), full.surface_area() * angle / TAU + TAU, 1e-12), "{degrees}");
+            let (_, mesh_volume) = mesh_area_volume(&part);
+            assert!(approx_rel(mesh_volume, part.volume(), 5e-3), "{degrees}: mesh {mesh_volume}");
+        }
+        // A quarter turn fills its corner of the box and no more.
+        let (lo, hi) = Brep::make_torus_part(Vec3::new(0.0, 0.0, 0.0), 5.0, 1.0, FRAC_PI_2).bounding_box().unwrap();
+        for (got, want) in [(lo.x, 0.0), (lo.y, 0.0), (lo.z, -1.0), (hi.x, 6.0), (hi.y, 6.0), (hi.z, 1.0)] {
+            assert!((got - want).abs() < 1e-9, "{lo:?} {hi:?}");
+        }
     }
 
     #[test]

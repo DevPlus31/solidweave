@@ -1,5 +1,6 @@
-//! Boolean operations (union, difference, intersection) on closed solids
-//! whose faces are all planar.
+//! Boolean operations (union, difference, intersection) on closed solids.
+//! This file handles solids whose faces are all planar, and hands the others
+//! to `curved.rs`.
 //!
 //! Method:
 //! 1. Cut each solid into convex polygons: its faces' triangles.
@@ -12,8 +13,6 @@
 //!    T-junctions (a corner of one piece on the edge of another), merge the
 //!    pieces of each plane into faces with holes, drop vertices in the
 //!    middle of straight edges, group faces into shells, and validate.
-//!
-//! Curved faces are not supported yet.
 
 use crate::{Brep, BrepError, Face, Surface, Vec3, VertexId};
 use std::collections::{HashMap, HashSet};
@@ -28,8 +27,9 @@ pub enum BooleanOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BooleanError {
-    /// An input has a curved face.
-    NotPlanar,
+    /// The faces touch without crossing, or meet in a way mini_brep cannot
+    /// follow safely.
+    Unsupported(String),
     /// An input is not a valid closed solid.
     InvalidInput(Vec<BrepError>),
     /// The pieces did not join into a valid solid.
@@ -39,7 +39,7 @@ pub enum BooleanError {
 impl std::fmt::Display for BooleanError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            BooleanError::NotPlanar => write!(f, "booleans support only solids with planar faces so far"),
+            BooleanError::Unsupported(s) => write!(f, "this boolean is not supported: {s}"),
             BooleanError::InvalidInput(e) => write!(f, "an input is not a valid solid: {e:?}"),
             BooleanError::InvalidResult(s) => write!(f, "the result is not a valid solid: {s}"),
         }
@@ -49,14 +49,12 @@ impl std::fmt::Display for BooleanError {
 impl std::error::Error for BooleanError {}
 
 impl Brep {
-    /// `self` op `other`. Both must be valid closed solids with planar
-    /// faces. The result may be empty (no faces), or have several shells:
+    /// `self` op `other`. Both must be valid closed solids. Faces may
+    /// meet in lines, circles, ellipses and general curves, but not merely
+    /// touch. The result may be empty (no faces), or have several shells:
     /// separate pieces, or a hollow inside.
     pub fn boolean(&self, other: &Brep, op: BooleanOp) -> Result<Brep, BooleanError> {
         for b in [self, other] {
-            if b.faces.iter().any(|f| !matches!(f.surface, Surface::Plane { .. })) {
-                return Err(BooleanError::NotPlanar);
-            }
             b.validate().map_err(BooleanError::InvalidInput)?;
         }
         // Tolerances scale with the model, as split points carry rounding.
@@ -65,6 +63,9 @@ impl Brep {
             .filter_map(|b| b.bounding_box())
             .map(|(lo, hi)| (hi - lo).length())
             .fold(1.0_f64, f64::max);
+        if [self, other].iter().flat_map(|b| &b.faces).any(|f| !matches!(f.surface, Surface::Plane { .. })) {
+            return crate::curved::boolean(self, other, op, scale);
+        }
         let eps = 1e-9 * scale;
 
         let mut a = Bsp::new(polygons(self), eps);
@@ -100,7 +101,9 @@ impl Brep {
                 a.invert();
             }
         }
-        rebuild(a.all_polygons(), 100.0 * eps)
+        // Clipping into many slivers can leave gaps that do not weld. The
+        // other method cuts each face only once, and says where solids touch.
+        rebuild(a.all_polygons(), 100.0 * eps).or_else(|_| crate::curved::boolean(self, other, op, scale))
     }
 }
 
@@ -680,9 +683,11 @@ mod tests {
     }
 
     #[test]
-    fn curved_inputs_are_refused() {
+    fn curved_inputs_are_handed_over() {
         let c = Brep::make_cylinder(Vec3::new(0.0, 0.0, 0.0), 1.0, 1.0);
         let b = cube(0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
-        assert_eq!(b.boolean(&c, BooleanOp::Union).unwrap_err(), BooleanError::NotPlanar);
+        // A quarter of the rod is inside the cube.
+        let both = b.boolean(&c, BooleanOp::Union).unwrap();
+        assert!((both.volume() - (1.0 + 0.75 * std::f64::consts::PI)).abs() < 1e-12);
     }
 }

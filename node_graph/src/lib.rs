@@ -328,20 +328,109 @@ mod tests {
     }
 
     #[test]
+    fn a_solid_in_two_pieces_can_be_measured_exported_and_rejoined() {
+        let mut g = Graph::new();
+        let plate = block(&mut g, [10.0, 4.0, 1.0, 0.0, 0.0]);
+        let wall = block(&mut g, [1.0, 4.0, 1.0, 4.0, 0.0]);
+        let split = boolean_node(&mut g, "SolidDifference", plate, wall);
+        let whole = boolean_node(&mut g, "SolidUnion", split, wall);
+        let export = g.add_node(Box::new(UsdExport));
+        g.connect(split, 0, export, 0).unwrap();
+        g.evaluate();
+        assert!((solid_volume(&g, split) - 36.0).abs() < 1e-9, "{:?}", g.error(split));
+        assert_eq!(g.solids_of(split)[0].piece_counts(), (2, 0));
+        assert_eq!(g.solids_of(whole)[0].piece_counts(), (1, 0));
+        assert!((solid_volume(&g, whole) - 40.0).abs() < 1e-9);
+        // One prim holding two Breps.
+        assert!(g.error(export).is_none(), "{:?}", g.error(export));
+        let breps = usd_brep::BrepArray::read_all(g.output(export, 0)[0].as_text().unwrap()).unwrap();
+        assert_eq!((breps.len(), breps[0].brep_count()), (1, 2));
+    }
+
+    #[test]
+    fn revolve_takes_an_angle_in_degrees() {
+        let build = |angle: f64| {
+            let text = format!("n0 = Rectangle()\nn1 = Slider(value={angle}, range=-10..400)\nn2 = Revolve(profile=n0.R, angle=n1.N)");
+            let mut g = Graph::from_text(&text).unwrap();
+            g.evaluate();
+            g
+        };
+        let volume = |angle: f64| solid_volume(&build(angle), NodeId(2));
+        let full = std::f64::consts::PI * 100.0 * 5.0;
+        assert!((volume(360.0) - full).abs() < 1e-9);
+        assert!((volume(90.0) - full / 4.0).abs() < 1e-9);
+        for bad in [0.0, -10.0, 361.0] {
+            assert!(build(bad).error(NodeId(2)).unwrap().contains("at most 360 degrees"), "{bad}");
+        }
+        // Graphs saved before the input existed still mean a full turn.
+        let mut old = Graph::from_text("n0 = Rectangle()\nn2 = Revolve(profile=n0.R)").unwrap();
+        old.evaluate();
+        assert!((solid_volume(&old, NodeId(2)) - full).abs() < 1e-9);
+    }
+
+    #[test]
     fn solid_booleans_report_what_they_cannot_do() {
         let mut g = Graph::new();
         let plate = block(&mut g, [10.0, 4.0, 1.0, 0.0, 0.0]);
-        // A cutter wall across the whole plate splits it in two.
-        let wall = block(&mut g, [1.0, 6.0, 3.0, 4.0, -1.0]);
-        let split = boolean_node(&mut g, "SolidDifference", plate, wall);
-        // A cylinder is curved.
-        let cyl = g.add_node(Box::new(Extrude));
-        let disc = g.add_node(Box::new(Circle));
-        g.connect(disc, 0, cyl, 0).unwrap();
-        let curved = boolean_node(&mut g, "SolidUnion", plate, cyl);
+        // A cutter over the whole plate leaves nothing.
+        let cover = block(&mut g, [12.0, 6.0, 3.0, -1.0, -1.0]);
+        let gone = boolean_node(&mut g, "SolidDifference", plate, cover);
+        // A ball that rests on the plate touches it at one point.
+        let ball = g.add_node(Box::new(Sphere));
+        let r = g.add_node(slider(0.5, 0.0, 10.0));
+        let at = [5.0, 2.0, 1.5].map(|v| g.add_node(slider(v, 0.0, 10.0)));
+        g.connect(r, 0, ball, 3).unwrap();
+        for (port, s) in at.into_iter().enumerate() {
+            g.connect(s, 0, ball, port).unwrap();
+        }
+        let resting = boolean_node(&mut g, "SolidUnion", plate, ball);
         g.evaluate();
-        assert!(g.error(split).unwrap().contains("2 shells"), "{:?}", g.error(split));
-        assert!(g.error(curved).unwrap().contains("planar"), "{:?}", g.error(curved));
+        assert!(g.error(gone).unwrap().contains("empty"), "{:?}", g.error(gone));
+        assert!(g.error(resting).unwrap().contains("touch"), "{:?}", g.error(resting));
+    }
+
+    #[test]
+    fn turned_solids_cross_at_any_angle() {
+        // A drill of radius 1 leaning 30 degrees, through a 10 x 5 x 2 plate.
+        let text = "n0 = Slider(value=2, range=0..20)\nn1 = Rectangle()\nn2 = Extrude(profile=n1.R, height=n0.N)\n\
+            n3 = Slider(value=1, range=0..5)\nn4 = Slider(value=20, range=0..50)\nn5 = Circle(radius=n3.N)\n\
+            n6 = Extrude(profile=n5.C, height=n4.N)\nn7 = Slider(value=-10, range=-50..50)\nn8 = MoveSolid(solid=n6.S, z=n7.N)\n\
+            n9 = Slider(value=30, range=-90..90)\nn10 = Rotate(solid=n8.S, y=n9.N)\nn11 = Slider(value=4, range=0..50)\n\
+            n12 = Slider(value=2.5, range=0..50)\nn13 = MoveSolid(solid=n10.S, x=n11.N, y=n12.N)\n\
+            n14 = SolidDifference(A=n2.S, B=n13.S)";
+        let mut g = Graph::from_text(text).unwrap_or_else(|e| panic!("{e}"));
+        g.evaluate();
+        assert_eq!(g.error(NodeId(14)), None);
+        // Every level slice of the hole is an ellipse of area pi / cos 30.
+        let hole = 2.0 * std::f64::consts::PI / 30f64.to_radians().cos();
+        let left = solid_volume(&g, NodeId(14));
+        assert!((left - (100.0 - hole)).abs() < 1e-9, "{left}");
+        assert_eq!(g.solids_of(NodeId(14))[0].counts().2, 7);
+    }
+
+    #[test]
+    fn rotate_turns_about_x_then_y_then_z() {
+        // A 10 x 5 x 1 block. x=90 takes it to y in -1..0, z in 0..5; then
+        // z=90 takes (x, y) to (-y, x).
+        let text = "n0 = Rectangle()\nn1 = Extrude(profile=n0.R)\nn2 = Slider(value=90, range=0..360)\n\
+            n3 = Rotate(solid=n1.S, x=n2.N, z=n2.N)\nn4 = MoveSolid(solid=n3.S, z=n2.N)";
+        let mut g = Graph::from_text(text).unwrap_or_else(|e| panic!("{e}"));
+        g.evaluate();
+        let (lo, hi) = g.solids_of(NodeId(4))[0].bounding_box().unwrap();
+        let close = |p: mini_brep::Vec3, x, y, z| (p - mini_brep::Vec3::new(x, y, z)).length() < 1e-12;
+        assert!(close(lo, 0.0, 0.0, 90.0) && close(hi, 1.0, 10.0, 95.0), "{lo:?} {hi:?}");
+    }
+
+    #[test]
+    fn solid_booleans_drill_round_holes() {
+        let text = "n0 = Rectangle()\nn1 = Extrude(profile=n0.R)\nn2 = Slider(value=1, range=0..5)\n\
+            n3 = Circle(radius=n2.N)\nn4 = Extrude(profile=n3.C)\nn5 = SolidDifference(A=n1.S, B=n4.S)";
+        let mut g = Graph::from_text(text).unwrap_or_else(|e| panic!("{e}"));
+        g.evaluate();
+        assert_eq!(g.error(NodeId(5)), None);
+        // The circle's centre is the rectangle's corner: a quarter is cut.
+        let left = solid_volume(&g, NodeId(1)) - solid_volume(&g, NodeId(5));
+        assert!((left - solid_volume(&g, NodeId(4)) / 4.0).abs() < 1e-9, "{left}");
     }
 
     #[test]

@@ -276,12 +276,12 @@ pub struct Revolve;
 impl NodeType for Revolve {
     fn name(&self) -> &'static str { "Revolve" }
     fn description(&self) -> &'static str {
-        "Spins a profile a full turn round the Z axis: x is the distance from the axis, y the height. A polygon gives discs, cylinders and cones; a circle clear of the axis gives a torus."
+        "Spins a profile round the Z axis by `angle` degrees, a full turn unless wired: x is the distance from the axis, y the height. A polygon gives discs, cylinders and cones; a circle clear of the axis gives a torus, or a bent rod for part of a turn. A part turn starts on the XZ plane and goes towards +Y."
     }
-    fn inputs(&self) -> Vec<Port> { vec![port("profile", Kind::Profile)] }
+    fn inputs(&self) -> Vec<Port> { vec![port("profile", Kind::Profile), num("angle", 360.0)] }
     fn outputs(&self) -> Vec<Port> { vec![port("S", Kind::Solid)] }
     fn solve(&self, kernel: &dyn Kernel, i: &[Value]) -> Result<Vec<Value>, String> {
-        Ok(vec![Value::Solid(kernel.revolve(i[0].as_profile()?)?)])
+        Ok(vec![Value::Solid(kernel.revolve(i[0].as_profile()?, i[1].as_number()?.to_radians())?)])
     }
 }
 
@@ -297,6 +297,39 @@ impl NodeType for Sphere {
     }
 }
 
+pub struct Rotate;
+impl NodeType for Rotate {
+    fn name(&self) -> &'static str { "Rotate" }
+    fn description(&self) -> &'static str {
+        "Turns a solid round the origin: by `x` degrees about the X axis, then `y` about Y, then `z` about Z, counter-clockwise seen from the axis's positive end. For slanted holes and crossing pipes; x=90 lays a vertical solid along -Y, y=90 along +X. Turn first, then place it with MoveSolid."
+    }
+    fn inputs(&self) -> Vec<Port> { vec![port("solid", Kind::Solid), num("x", 0.0), num("y", 0.0), num("z", 0.0)] }
+    fn outputs(&self) -> Vec<Port> { vec![port("S", Kind::Solid)] }
+    fn solve(&self, kernel: &dyn Kernel, i: &[Value]) -> Result<Vec<Value>, String> {
+        let axes = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+        let mut solid = i[0].clone();
+        for (axis, angle) in axes.into_iter().zip(&i[1..]) {
+            let angle = angle.as_number()?;
+            if angle != 0.0 {
+                solid = Value::Solid(kernel.rotate(solid.as_solid()?, axis, angle.to_radians())?);
+            }
+        }
+        Ok(vec![solid])
+    }
+}
+
+pub struct MoveSolid;
+impl NodeType for MoveSolid {
+    fn name(&self) -> &'static str { "MoveSolid" }
+    fn description(&self) -> &'static str { "Moves a solid by (x, y, z). Feed a list into x, y or z to make a row of copies." }
+    fn inputs(&self) -> Vec<Port> { vec![port("solid", Kind::Solid), num("x", 0.0), num("y", 0.0), num("z", 0.0)] }
+    fn outputs(&self) -> Vec<Port> { vec![port("S", Kind::Solid)] }
+    fn solve(&self, kernel: &dyn Kernel, i: &[Value]) -> Result<Vec<Value>, String> {
+        let by = Vec3::new(i[1].as_number()?, i[2].as_number()?, i[3].as_number()?);
+        Ok(vec![Value::Solid(kernel.translate(i[0].as_solid()?, by)?)])
+    }
+}
+
 /// Solid union, difference or intersection, item by item (longest list).
 pub struct SolidBoolean(pub BooleanOp);
 impl NodeType for SolidBoolean {
@@ -309,9 +342,9 @@ impl NodeType for SolidBoolean {
     }
     fn description(&self) -> &'static str {
         match self.0 {
-            BooleanOp::Union => "A and B joined into one solid. Planar faces only for now.",
-            BooleanOp::Difference => "A with B cut away. Planar faces only for now.",
-            BooleanOp::Intersection => "The part A and B have in common. Planar faces only for now.",
+            BooleanOp::Union => "A and B joined into one solid. They must overlap or share a face, not merely touch.",
+            BooleanOp::Difference => "A with B cut away, such as a drilled hole. Let B stick out a little where it should cut right through.",
+            BooleanOp::Intersection => "The part A and B have in common.",
         }
     }
     fn inputs(&self) -> Vec<Port> { vec![port("A", Kind::Solid), port("B", Kind::Solid)] }
@@ -371,9 +404,9 @@ impl NodeType for UsdExport {
 }
 
 /// Every node type's name, in menu order.
-pub const NODE_NAMES: [&str; 16] = [
+pub const NODE_NAMES: [&str; 18] = [
     "Slider", "Series", "MassAdd", "Rectangle", "Polygon", "Circle", "Move", "Difference", "Extrude", "Revolve", "Sphere",
-    "SolidUnion", "SolidDifference", "SolidIntersection", "Volume", "UsdExport",
+    "Rotate", "MoveSolid", "SolidUnion", "SolidDifference", "SolidIntersection", "Volume", "UsdExport",
 ];
 
 /// Registry: a new node of the type called `name` (as `NodeType::name`
@@ -391,6 +424,8 @@ pub fn create(name: &str) -> Option<Box<dyn NodeType>> {
         "Extrude" => Box::new(Extrude),
         "Revolve" => Box::new(Revolve),
         "Sphere" => Box::new(Sphere),
+        "Rotate" => Box::new(Rotate),
+        "MoveSolid" => Box::new(MoveSolid),
         "SolidUnion" => Box::new(SolidBoolean(BooleanOp::Union)),
         "SolidDifference" => Box::new(SolidBoolean(BooleanOp::Difference)),
         "SolidIntersection" => Box::new(SolidBoolean(BooleanOp::Intersection)),

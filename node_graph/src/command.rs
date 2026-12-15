@@ -10,7 +10,10 @@
 //! its own mistakes from it.
 
 use crate::graph::{Graph, NodeId};
+use crate::kernel::Solid;
 use crate::nodes::{NODE_NAMES, NodeType, Port, create, library};
+use crate::value::Value;
+use mini_brep::Ring;
 use std::fmt::{self, Write as _};
 
 /// One edit, as an AI tool call describes it.
@@ -109,13 +112,7 @@ impl Graph {
         }
         for (id, solid) in self.result_solids() {
             let name = self.node_type(id).expect("live node").name();
-            let (v, e, f) = solid.counts();
-            let mut line = format!("n{} {name}: solid, volume {}, area {}", id.0, num(solid.volume()), num(solid.surface_area()));
-            if let Some((lo, hi)) = solid.bounding_box() {
-                let _ = write!(line, ", box ({}, {}, {}) to ({}, {}, {})", num(lo.x), num(lo.y), num(lo.z), num(hi.x), num(hi.y), num(hi.z));
-            }
-            let _ = write!(line, ", {v} vertices, {e} edges, {f} faces");
-            report.results.push(line);
+            report.results.push(format!("n{} {name}: {}", id.0, describe_solid(solid.as_ref())));
             // The exchange form must pass NVIDIA's rules (BA_xxx codes).
             let brep = solid.to_brep_array("Solid");
             for issue in usd_brep::validate(&brep).into_iter().filter(|i| i.severity == usd_brep::Severity::Failure) {
@@ -126,6 +123,29 @@ impl Graph {
             report.problems.push("the graph makes no solid".into());
         }
         report
+    }
+
+    /// What one node makes, step or result: its line of the text form (with
+    /// its error, if any), then every output's values. `check` covers only
+    /// the final solids; this is how to find the step where a part goes wrong.
+    pub fn inspect(&mut self, id: NodeId) -> Result<String, String> {
+        const MAX_ITEMS: usize = 12;
+        self.evaluate();
+        let outputs = self.type_of(id)?.outputs();
+        let name = format!("n{} = ", id.0);
+        let text = self.to_text();
+        let mut s = format!("{}\n", text.lines().find(|l| l.starts_with(&name)).expect("live nodes have a line"));
+        for (o, port) in outputs.iter().enumerate() {
+            let data = self.output(id, o);
+            let _ = writeln!(s, "{} ({:?}): {} item{}", port.name, port.kind, data.len(), if data.len() == 1 { "" } else { "s" });
+            for (i, v) in data.iter().take(MAX_ITEMS).enumerate() {
+                let _ = writeln!(s, "  [{i}] {}", describe(v));
+            }
+            if data.len() > MAX_ITEMS {
+                let _ = writeln!(s, "  … and {} more", data.len() - MAX_ITEMS);
+            }
+        }
+        Ok(s)
     }
 
     fn type_of(&self, id: NodeId) -> Result<&dyn NodeType, String> {
@@ -191,6 +211,52 @@ fn signature(ty: &dyn NodeType) -> String {
     let outs: Vec<String> = ty.outputs().iter().map(|p| format!("{}: {:?}", p.name, p.kind)).collect();
     let state = ty.state().map_or(String::new(), |s| format!(" [{s}]"));
     format!("{}({}) -> {}{state}", ty.name(), ins.join(", "), outs.join(", "))
+}
+
+/// A value with the measurements that show whether it is the right size and
+/// in the right place.
+fn describe(value: &Value) -> String {
+    match value {
+        Value::Number(n) => n.to_string(),
+        Value::Solid(s) => describe_solid(s.as_ref()),
+        Value::Profile(p) => {
+            let ring = |r: &Ring| match r {
+                Ring::Circle { center, radius } => format!("circle at ({}, {}) radius {}", num(center.x), num(center.y), num(*radius)),
+                Ring::Polygon(pts) => {
+                    let span = |f: fn(&mini_brep::Vec3) -> f64| {
+                        let (lo, hi) = pts.iter().map(f).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), c| (lo.min(c), hi.max(c)));
+                        format!("{} to {}", num(lo), num(hi))
+                    };
+                    format!("{} corners, x {}, y {}", pts.len(), span(|p| p.x), span(|p| p.y))
+                }
+            };
+            let mut s = format!("profile: {}", ring(&p.outer));
+            for h in &p.holes {
+                let _ = write!(s, "; hole: {}", ring(h));
+            }
+            s
+        }
+        other => other.to_string(),
+    }
+}
+
+fn describe_solid(solid: &dyn Solid) -> String {
+    let (v, e, f) = solid.counts();
+    let mut s = format!("solid, volume {}, area {}", num(solid.volume()), num(solid.surface_area()));
+    if let Some((lo, hi)) = solid.bounding_box() {
+        let _ = write!(s, ", box ({}, {}, {}) to ({}, {}, {})", num(lo.x), num(lo.y), num(lo.z), num(hi.x), num(hi.y), num(hi.z));
+    }
+    let _ = write!(s, ", {v} vertices, {e} edges, {f} faces");
+    // Seldom meant, so say so: a cut that went right through, or a pocket
+    // that does not reach the outside.
+    let (pieces, hollows) = solid.piece_counts();
+    if pieces > 1 {
+        let _ = write!(s, ", in {pieces} SEPARATE PIECES");
+    }
+    if hollows > 0 {
+        let _ = write!(s, ", with {hollows} enclosed hollow{}", if hollows == 1 { "" } else { "s" });
+    }
+    s
 }
 
 fn port_index(ports: &[Port], name: &str, node: NodeId, what: &str) -> Result<usize, String> {
@@ -345,9 +411,9 @@ mod tests {
     }
 
     #[test]
-    fn check_reports_kernel_refusals() {
+    fn check_says_when_a_cut_goes_right_through() {
         let (mut g, [_, ext, _]) = block();
-        // A wall across the block splits it in two: one shell only for now.
+        // A wall across the block splits it in two.
         let (r, m, e, cut) = (add(&mut g, "Rectangle"), add(&mut g, "Move"), add(&mut g, "Extrude"), add(&mut g, "SolidDifference"));
         let (w, d, x, y, h) = (add(&mut g, "Slider"), add(&mut g, "Slider"), add(&mut g, "Slider"), add(&mut g, "Slider"), add(&mut g, "Slider"));
         set(&mut g, w, 2.0, None).unwrap();
@@ -362,9 +428,45 @@ mod tests {
             wire(&mut g, from, out, to, inp).unwrap();
         }
         let report = g.check();
-        assert_eq!(report.problems.len(), 2, "{report}");
-        assert!(report.problems[0].starts_with(&format!("n{} SolidDifference: the result has 2 shells", cut.0)), "{report}");
-        assert_eq!(report.problems[1], "the graph makes no solid");
+        assert!(report.is_ok(), "{report}");
+        assert!(report.results[0].starts_with(&format!("n{} SolidDifference: solid, volume 720,", cut.0)), "{report}");
+        assert!(report.results[0].ends_with("16 vertices, 24 edges, 12 faces, in 2 SEPARATE PIECES"), "{report}");
+    }
+
+    #[test]
+    fn inspect_shows_steps_that_check_leaves_out() {
+        let text = "
+            n0 = Slider(value=20, range=0..100)
+            n1 = Rectangle(x=n0.N)
+            n2 = Slider(value=3, range=0..20)
+            n3 = Series(start=n2.N, count=n2.N)
+            n4 = Circle()
+            n5 = Move(profile=n4.C, x=n3.S, y=n2.N)
+            n6 = Difference(outer=n1.R, holes=n5.P)
+            n7 = Extrude(profile=n6.P)
+            n8 = Rectangle(x=n9.N)
+            n9 = Slider(value=0, range=0..1)
+        ";
+        let mut g = Graph::from_text(text).unwrap();
+        let mut inspect = |n: usize| g.inspect(NodeId(n)).unwrap_or_else(|e| e);
+        // The holes overlap (1 apart, radius 1): the failure is at n6, and
+        // the step before shows why.
+        assert!(inspect(6).starts_with("n6 = Difference(outer=n1.R, holes=n5.P)   # ERROR:"), "{}", inspect(6));
+        assert_eq!(
+            inspect(5),
+            "n5 = Move(profile=n4.C, x=n3.S, y=n2.N)\nP (Profile): 3 items\n  [0] profile: circle at (3, 3) radius 1\n  \
+[1] profile: circle at (4, 3) radius 1\n  [2] profile: circle at (5, 3) radius 1\n"
+        );
+        assert!(inspect(1).ends_with("R (Profile): 1 item\n  [0] profile: 4 corners, x 0 to 20, y 0 to 5\n"), "{}", inspect(1));
+        assert!(inspect(7).contains("ERROR: upstream Difference failed\nS (Solid): 0 items\n"), "{}", inspect(7));
+        assert!(inspect(42).starts_with("there is no node n42"));
+    }
+
+    #[test]
+    fn inspect_cuts_long_lists_short() {
+        let mut g = Graph::from_text("n0 = Slider(value=40, range=0..100)\nn1 = Series(count=n0.N)").unwrap();
+        let s = g.inspect(NodeId(1)).unwrap();
+        assert!(s.contains("S (Number): 40 items") && s.ends_with("  [11] 11\n  … and 28 more\n"), "{s}");
     }
 
     #[test]

@@ -5,6 +5,10 @@ graph of named sliders and solids that you can read, adjust and export. Written
 from scratch in Rust, with native support for NVIDIA's OpenUSD B-rep
 (BrepArray) format.
 
+⭐ **If you like the idea of CAD that an AI can drive,
+[star Solidweave on GitHub](https://github.com/DevPlus31/solidweave).** It helps
+other people find the project, and it shows that the work is worth continuing.
+
 ![An electric surfboard in exploded view: deck pad, battery hatch, battery, controller, motor, shaft, impeller, jet nozzle, fins and hull](designs/e_surfboard_exploded.png)
 
 *An electric surfboard: 33 exact solids from a graph of 318 nodes, with 16
@@ -50,6 +54,31 @@ the hole above stays centred whatever the plate's size.
 
 *What `render` shows the AI: the surfboard cut open at `y=0`.*
 
+## What you can make
+
+![A small open case with rounded corners and screw bosses inside, with the name SOLIDWEAVE engraved in its front](docs/case.png)
+
+*A case in 21 nodes: a box, rounded, hollowed to a 2 mm wall, with four screw
+bosses from the part library and its name engraved.*
+
+- **Outlines** with rounded corners, arcs and smooth curves, extruded or spun
+  round an axis: plates, brackets, knobs, bottles, pointed tips.
+- **Finishing:** `Fillet`, `Chamfer`, and `Shell` to hollow a part to one wall
+  thickness. Edges are picked by where they are, such as
+  `edges=[vertical & outer]`, so the pick still holds when a slider moves.
+- **Sweeps, lofts and threads:** pipes and handles along a route, shapes that
+  change on the way up, ISO metric screw threads.
+- **Text**, joined to a part or engraved in it, also on round surfaces.
+- **Patterns and mirrors**, and **reusable parts** with sliders of their own.
+- **A part library:** screws, nuts, washers, bearings, and the holes and bosses
+  they need. Check the sizes against the standard before you make something
+  that depends on them.
+- **Goals:** ask for a volume or a weight, and the slider value is worked out.
+
+Known limits: fillets work on straight edges and on circles whose faces share
+an axis; sweeps need a radius at every bend; lofts between different shapes,
+and threads, are made of flat facets.
+
 ## Design with an AI
 
 Install [Rust](https://rustup.rs) and clone this repository. Then use either
@@ -84,6 +113,8 @@ reloads on every change. Install the server again after its code changes.
 | `guide`, `get_graph` | How graphs work and every node type; the graph as text |
 | `write_graph`, `patch` | Write a whole part; make several edits, or none if one fails |
 | `add_node`, `remove_node`, `connect`, `set_input`, `disconnect`, `set_slider`, `set_name` | Single edits; `set_input` gives a number or a formula |
+| `define_part`, `remove_part` | Make a reusable part of the graph, or change it everywhere it is used |
+| `find_slider` | Find the slider value that gives a volume, weight or size |
 | `restore` | Go back to an earlier revision, with its layout |
 | `check`, `inspect` | What the graph makes and what is wrong; what one node makes |
 | `check_fit` | Which parts overlap, and what breaks at the ends of the sliders' ranges |
@@ -109,20 +140,23 @@ rewrites the open `.swv` file, as the MCP tools do, and the editor reloads it.*
 
 ### How good is the AI at it?
 
-Not measured yet. The assistant is an early feature, tested with recorded
-replies rather than many real prompts. The measuring tool is ready: `measure_ai`
-gives it 29 fixed prompts, from a plain plate to a pipe tee with a slanted
-branch, and compares each part with a reference by volume, size, pieces,
-hollows and where its features are.
+Hardly measured yet. Claude Code with the Solidweave tools made the two parts it
+was tried on, a plate and a washer, correctly (one run each, December 2026).
+Those are the easiest; the assistant in the editor has not been measured. The
+tool for it is ready: `measure_ai` gives 29 fixed prompts, from a plain plate to
+a pipe tee with a slanted branch, and compares each part with a reference by
+volume, size, pieces, hollows and where its features are.
 
 ```
 cargo run -p cad_app --bin measure_ai                  # list the prompts; free
 cargo run -p cad_app --bin measure_ai -- plate washer  # run two of them
 cargo run -p cad_app --bin measure_ai -- all           # run them all
+cargo run -p cad_app --bin measure_ai -- --claude-code plate  # through Claude Code
 ```
 
 Running prompts needs `ANTHROPIC_API_KEY` and is billed to its account; the
-summary gives the tokens used and their cost. Every message is kept in `out/`.
+summary gives the tokens used and their cost. With `--claude-code` they run
+through Claude Code instead and count towards the plan it is signed in with. Every message is kept in `out/`.
 
 ## Without an AI
 
@@ -137,7 +171,7 @@ each change to an open file as you make it (File → Autosave turns this off).
 | Crate | What it is |
 |---|---|
 | `node_graph` | Dataflow graph in the style of Grasshopper, its text form, and the command API the AI uses. |
-| `mini_brep` | B-rep kernel: planes, cylinders, cones, spheres, tori; extrude, revolve, and booleans at any angle, such as slanted holes and crossing pipes; volume and area; validation. |
+| `mini_brep` | B-rep kernel: planes, cylinders, cones, spheres, tori; extrude, revolve, sweep, loft, threads, fillets, chamfers, shells, and booleans at any angle, such as slanted holes and crossing pipes; volume and area; validation. |
 | `usd_brep` | Reads, writes and validates BrepArray files, text (`.usda`) and binary (`.usdc`). |
 | `cad_app` | The editor, the AI assistant, the MCP server and `measure_ai`. |
 
@@ -161,7 +195,7 @@ endorsed by NVIDIA.
   132 of NVIDIA's sample files, and on 24 files made to break the rules that
   those do not.
 - **Kernel, graph and editor:** our own designs. Our exported solids load
-  into NVIDIA's SMLib kernel as valid solids with matching volumes (all 32
+  into NVIDIA's SMLib kernel as valid solids with matching volumes (all 62
   demo solids and 1200 files of random ones) and pass SMLib's full geometry
   checks (all demos, 1198 of the 1200 random files), and our booleans give the
   same volumes as SMLib's (39 of 39, 33 of them with curved faces). That is how we
@@ -170,6 +204,16 @@ endorsed by NVIDIA.
 Future features ported from NVIDIA's code follow one rule: their code is the
 specification and the reference to test against, and the Rust version is
 designed from scratch. See `NOTICE` for attribution under Apache-2.0.
+
+## Support the project
+
+Solidweave is free and open source. If it is useful or interesting to you:
+
+- ⭐ [Star it on GitHub](https://github.com/DevPlus31/solidweave), so that more
+  people find it.
+- [Open an issue](https://github.com/DevPlus31/solidweave/issues) with a part it
+  could not make, or a feature you miss.
+- Show someone a part you made with it.
 
 ## License
 
@@ -185,3 +229,5 @@ shall be dual licensed as above, without any additional terms or conditions.
 The NVIDIA test files in `usd_brep/tests/fixtures/` stay under NVIDIA's
 Apache-2.0 licence (see the `NOTICE.md` there), and `NOTICE` lists everything
 that derives from NVIDIA's usd-brep and from csg.js.
+The typeface Hack in `node_graph/fonts/` has its own licence (MIT and Bitstream
+Vera), kept beside it.

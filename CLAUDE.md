@@ -17,7 +17,9 @@ verified results, BrepArray format facts and the roadmap.
   live session against the API (without a key it checks the error path).
 - `cargo run -p cad_app --bin measure_ai` lists the fixed prompts the
   assistant is measured on; with prompt names or `all` it runs them, billed
-  to the key's account, so ask the user first. A new prompt goes in
+  to the key's account, so ask the user first. With `--claude-code` it
+  runs them through Claude Code (`cad_app/src/claude_code.rs`) on the user's
+  subscription, without a key; that uses up their plan's limits, so ask too. A new prompt goes in
   `cad_app/src/prompts.rs` with a reference graph and, in its tests, a volume
   worked out by hand.
 - The MCP server runs as an installed program, so that it starts at once
@@ -41,7 +43,7 @@ verified results, BrepArray format facts and the roadmap.
   Screenshots are fine; test UI logic in `cad_app/src/document.rs`.
 - `cargo test --workspace` runs everything, including tests against NVIDIA's
   sample files in `usd_brep/tests/fixtures/` (Apache-2.0, see NOTICE.md).
-- Examples: `kernel_demo` and `boolean_cases` (mini_brep), `graph_demo`
+- Examples: `kernel_demo` and `boolean_cases` (mini_brep), `graph_demo`, `shapes_demo`
   (node_graph), `demo`, `validate_files`, `read_files`, `roundtrip`, `import_files`,
   `usdc_files` (usd_brep). Example names must stay unique across the workspace, or their
   binaries overwrite each other in `target/`.
@@ -50,7 +52,7 @@ verified results, BrepArray format facts and the roadmap.
 
 Tools in `usd_brep/tools/compare_with_nvidia/`. After any change to export or
 geometry, export with `cargo run -p usd_brep --example demo -- DIR` (and
-`graph_demo`) and run all three NVIDIA checks below.
+`graph_demo`, and `shapes_demo` of node_graph with a DIR) and run all three NVIDIA checks below.
 
 - **Python validator:** `run.sh <usd-brep checkout>` (bash) compares our
   validator with NVIDIA's on their files; `validate_runner.py` checks single

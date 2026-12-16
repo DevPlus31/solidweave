@@ -21,8 +21,8 @@ cad_app ──► node_graph ──► mini_brep ◄── usd_brep
 
 Only `cad_app` has external dependencies (eframe/egui 0.36, egui-snarl 0.12,
 rfd 0.17 for file dialogs, ureq 3 and serde_json 1 for the AI assistant, png
-and base64 for its pictures). Sizes (src, with tests): mini_brep ~7,500 lines,
-node_graph ~2,200, usd_brep ~5,800, cad_app ~3,300.
+and base64 for its pictures). Sizes (src, with tests): mini_brep ~11,000 lines,
+node_graph ~6,300, usd_brep ~4,700, cad_app ~6,400.
 
 ### cad_app (egui 0.36 / eframe, egui-snarl 0.12, rfd 0.17, ureq 3, serde_json 1)
 The desktop editor: `cargo run -p cad_app`.
@@ -43,10 +43,19 @@ The desktop editor: `cargo run -p cad_app`.
   `editor.rs`) go just left of what they feed, and tall columns wrap, so a
   graph of hundreds of nodes fits the view; View → Arrange nodes does this
   afresh for the whole graph, and Undo reverts it.
-- Speed: an edit recomputes only the nodes that depend on it. When the last
-  recompute took over 40 ms, a drag waits for the pointer to rest for 80 ms
-  (`recompute` in `app.rs`), so the slider itself never stutters; the window
-  does still stop while a recompute runs. The dev profile is optimised, as an
+- Speed: an edit recomputes only the nodes that depend on it, on another
+  thread (`background.rs`), so a slow part does not stop the window. A job
+  evaluates a clone of the graph and makes the preview's triangles. The graph
+  then adopts the results, except for nodes edited meanwhile: every edit
+  stamps the nodes it reaches, and only equal stamps count. The old preview
+  stays until the new one is there; during a long drag each finished job is
+  shown, and on release an outdated one is stopped before its next node. A
+  frame waits up to 8 ms for a job it starts, so small parts change in the
+  same frame. An export waits for the part. If the kernel panics, the status
+  bar says so and the next edit tries again. Measured on the surfboard
+  without a window or GPU, on a busy machine: while its thickness is dragged
+  (about 1 s or more per recompute) the median frame takes 29 ms and the
+  worst 63 ms. The dev profile is optimised, as an
   unoptimised egui is too slow for hundreds of nodes.
 - 3D preview in the middle: the graph's results only (solids no other
   geometry node consumes, so a boolean's cutter is not drawn over its
@@ -72,7 +81,9 @@ The desktop editor: `cargo run -p cad_app`.
   go back to it as tool errors that say what would work. When it stops,
   `Graph::check` runs; if there are problems they go back to it, up to 3
   times. At most 25 requests per prompt. The whole turn is one undo step.
-  Requests run on a background thread; nodes it adds are laid out below the
+  Requests run on a background thread, and so do its tools, on copies of
+  the graph and the conversation; if the user edits the graph meanwhile, that
+  step is done again on theirs. Nodes it adds are laid out below the
   existing ones. The conversation logic is tested with recorded replies;
   `cargo test -p cad_app -- --ignored` runs one live session. A reply that
   was cut off or declined ends the turn with an error and runs none of its
@@ -140,7 +151,8 @@ The desktop editor: `cargo run -p cad_app`.
   prompt are covered by unit tests of their logic only.
 
 ### mini_brep
-A small B-rep kernel (`lib.rs`, `boolean.rs`, `curved.rs`, `trim.rs`, `traced.rs`, `shells.rs`).
+A small B-rep kernel (`lib.rs`, `boolean.rs`, `curved.rs`, `trim.rs`, `traced.rs`, `shells.rs`,
+  `ring.rs`, `local.rs`, `round.rs`, `shell.rs`, `along.rs`).
 - Geometry: `Vec3`, `Curve` (below),
   `Surface::{Plane, Cylinder, Cone, Sphere, Torus}`, with the BrepArray
   schema's own parameterisations. All but the plane are surfaces of
@@ -158,21 +170,45 @@ A small B-rep kernel (`lib.rs`, `boolean.rs`, `curved.rs`, `trim.rs`, `traced.rs
   is used once forward and once reversed. A full circle is one closed edge
   (start vertex = end vertex); a cylinder face is closed by a seam edge it uses
   twice, as in NVIDIA's SMLib output.
-- `Profile { outer: Ring, holes: Vec<Ring> }`, a `Ring` being a polygon or a
-  circle. `Profile::validate()` checks flatness, simple rings, holes strictly
+- `Profile { outer: Ring, holes: Vec<Ring> }`, a `Ring` being a polygon, a
+  circle or a `Path` of straight sides and arcs. Each `Corner` of a path has a
+  `bulge` for the side after it, tan(angle turned / 4), as in DXF: 0 is
+  straight, ±1 a half circle. An arc extrudes to a part of a cylinder and
+  revolves to a part of a sphere or torus. `Profile::validate()` (`ring.rs`) checks flatness, simple rings, holes strictly
   inside the outline and apart (touching counts as overlap), since a misplaced
   hole still gives valid topology.
 - Builders: `extrude(&Profile, h)`; `make_box`, `make_cylinder`,
   `extrude_polygon`, `extrude_profile` build on it. `revolve(&[[r, z]])` spins
   a polygon round Z into discs/rings, cylinders and cones (tips on the axis
   allowed; `check_revolve_profile` rejects crossing the axis, pinches and
-  enclosed hollows). `revolve_part` and `make_torus_part` stop short of a
+  enclosed hollows). `revolve_path(&[Corner])` spins an outline with arcs too:
+  an arc whose centre is on the axis sweeps a part of a sphere, any other a
+  part of a torus. A torus's major radius may be zero or negative: the arc's
+  centre then lies on or beyond the axis, as for the side of a barrel, and only
+  the part with ρ > 0 is the surface. An arc that ends on the axis square to it
+  (meant to about three digits, then taken as exact) makes a smooth dome; at a
+  slant it makes a pointed or dented tip, as of a bullet or an apple. `revolve_part`, `revolve_path_part` and `make_torus_part` stop short of a
   full turn and close the ends with flat faces. `make_sphere` and `make_torus` copy SMLib's topology
   (sphere: 2 poles, 1 half-circle seam; torus: 1 vertex, 2 closed seams).
   Cones always point their axis to the wide end, keeping semiAngle in
   (0, π/2): NVIDIA's validator demands that (BA_515) though its schema
   allows (−π/2, π/2). Low level: `add_vertex`, `add_edge`,
   `add_face`, `add_shell`.
+- Reworking finished solids. A `Pick` (`local.rs`) says which edges or faces are
+  meant by where they are (a side, a direction, nearest to a point), never by
+  number. `rounded` and `bevelled` (`round.rs`) ease straight edges whose faces
+  run along them, and circles whose faces share their axis; edges that run on
+  smoothly go along. At a corner of three edges, one, two (a mitre) or all
+  three (a ball) may be eased. Other edges are refused with the place.
+  `hollowed` (`shell.rs`) moves every face inwards by the wall and cuts out what
+  is inside; a wall as thick as a rounding is refused, so hollow first and
+  round after. `stamped` presses shapes into the surface or raises them, the
+  bottom following the surface.
+- Carrying a profile along (`along.rs`): `sweep` follows straight stretches and
+  circular bends without twisting (open routes only, every corner with a
+  radius); `loft` joins outlines at rising heights, exactly for circles above
+  each other and by flat facets of 5° otherwise, without holes; `thread` makes
+  an ISO metric rod of flat facets, 24 to a turn, without a lead-in.
 - `pieces()` (`shells.rs`) groups shells into separate solids, each an outer
   shell with its hollows, by solid-angle containment; `piece_counts()` says
   how many there are.
@@ -236,13 +272,16 @@ A Grasshopper-style dataflow engine on top of mini_brep (and usd_brep, for
 export).
 - Every port carries a list. Nodes define `solve` for one item, and the engine
   applies longest-list matching. List nodes override `solve_lists`.
-- Nodes: Slider, Series, MassAdd, Rectangle, Polygon, Circle, Move,
+- Nodes: Slider, Series, MassAdd, Rectangle, Polygon, Circle, Outline, Move,
   Difference, Extrude, Revolve, Sphere, Rotate, MoveSolid, SolidUnion,
-  SolidDifference, SolidIntersection, Volume, UsdExport. Rotate turns a solid
+  SolidDifference, SolidIntersection, Volume, UsdExport; LinearPattern,
+  CircularPattern, Mirror, Fuse, CutAll (`pattern.rs`); Fillet, Chamfer, Shell,
+  Engrave, Sweep, Loft, ProfileList, Thread, Text (`shape.rs`); MetricSize and
+  BearingSize (`standard.rs`). Rotate turns a solid
   round the origin (X, then Y, then Z, in degrees) and MoveSolid places it,
   for slanted holes and crossing pipes. Revolve spins a profile drawn in XY
-  (x = distance from the axis, y = height) round Z; a circle clear of the
-  axis gives a torus; its `angle` input is in degrees, 360 by default. Solid
+  (x = distance from the axis, y = height) round Z, arcs and rounded corners of an Outline included (domes,
+  knobs, barrels, bottles); a circle clear of the axis gives a torus; its `angle` input is in degrees, 360 by default. Solid
   booleans may give several pieces, which `check` points out; only an empty
   result is refused. Profiles travel as
   `Value::Profile` (outline plus holes). `Difference` cuts the whole holes
@@ -266,6 +305,32 @@ export).
   `#` comments ignored. Wires go through `connect`, so mismatches and cycles
   are refused; errors name the line. Constants other than an input's
   default are refused: numbers come from Sliders, so they stay editable.
+- `Outline` draws a profile point by point (`path.rs`):
+  `path=[(0, 0), (n0.N, 0, 5), (n0.N, 20), arc(n0.N / 2, 28), (0, 20)]`.
+  `(x, y)` is a corner, `(x, y, r)` one rounded with radius r, and `arc(x, y)`
+  bends the side between its neighbours through that point. Every number can be
+  a formula; as with formulas, each output read is also a wire into the one
+  input. Only a corner between two straight sides can be rounded. Removing a
+  node the path reads puts the whole path back to its default. Versions before
+  2026-12-16 cannot read a file with an Outline.
+  `smooth(x, y)` is a point a smooth curve goes through. The curve is made of
+  arcs, two from point to point, that run into each other without a kink, so
+  its solids stay exact.
+- Picks and routes (`pick.rs`) are written the same way:
+  `edges=[top & outer, near(10, 0, 5)]` for Fillet, Chamfer and Shell, and
+  `route=[(0, 0, 0), (40, 0, 0, 8), (40, 30, 0)]` for Sweep.
+- Text (`letters.rs`) reads the outlines of the typeface Hack from
+  `node_graph/fonts/` (MIT and Bitstream Vera licence, kept beside it), which is
+  built into the program. Its curves become short straight sides.
+- Reusable parts (`part.rs`): `part Boss "what it is"` … `end` before the nodes
+  holds a graph of its own. Its named Sliders are the inputs of nodes of type
+  `Boss`, and what it makes is their output. `library.txt` holds ten that are
+  always there: screws, nut, washer, bearing, and the holes and bosses they
+  need. Their sizes were written from memory of the ISO standards and have not
+  been checked against them.
+- Goals (`goal.rs`, the AI's `find_slider`): finds the value of a Slider for
+  which an output, such as a volume, reaches a target.
+- Versions before 2026-12-16 cannot read a file that uses any of these.
 - A number input takes a wire, a constant (`y=90`) or a formula
   (`x=n0.N / 2 - 5`; `formula.rs`, `set_input`): `+ - * /`, brackets, `pi` and 13
   functions, angles in degrees. Each output a formula reads is also a wire, so
@@ -305,7 +370,11 @@ Pure-Rust support for NVIDIA's `BrepArray` prim
   750) are in `validate/consistency.rs`. Plus warnings `RS_001` (loop
   chaining) and `RS_002` (vertices on line, circle and NURBS edge curves).
 - `convert`: `from_mini_brep` writes exact planes, cylinders, cones, spheres,
-  tori, lines, circles and ellipses (conventions below); other crossing curves
+  tori, lines, circles and ellipses (conventions below); a torus whose tube
+  reaches the axis or is centred beyond it (minor ≥ major) as an exact rational
+  quadratic NURBS surface, since the schema wants a positive major radius
+  (BA_521) and SMLib's level 2 check calls the first kind invalid (it compares
+  the turn round the axis with limits meant for the turn round the tube); other crossing curves
   as cubic NURBS within 1e-8 of their size; and UV trim curves for trimmed
   faces (degree 1 for lines, rational quadratic for arcs, cubic for the rest).
   A face whose outline passes through a pole or a cone's tip has no UV curves,
@@ -314,7 +383,7 @@ Pure-Rust support for NVIDIA's `BrepArray` prim
   NVIDIA's `cubeWithVoid.usda`.
 - `to_mini_brep` imports one manifold solid, hollows included: exact planes,
   cylinders, cones, spheres and tori, trimmed in any way; ellipses; and NURBS
-  that turn out to be flat faces, lines, circles, or edges where the two faces
+  that turn out to be flat faces, parts of tori, lines, circles, or edges where the two faces
   cross (which are traced again from the exact surfaces). It understands how SMLib writes shapes (circles as
   rational NURBS curves, cylinders as cones of angle 0, cones with a negative
   angle). Refused with a reason: other NURBS geometry, edges where two
@@ -344,6 +413,10 @@ them is not in the repository.
 | NVIDIA's Python validator on our exports | 27 / 27 files pass |
 | Exports loaded into NVIDIA's SMLib kernel (`smlib_import.py`) | 32 / 32 manifold solids |
 | NVIDIA's `brep_geometry_validator.exe --level 2 --no-healer` (SMLib `AssertValid`) | 27 / 27 files, 0 invalid solids; it does fail NVIDIA's broken `coverage_limits` cylinders (7 checks each) |
+| Outlines with arcs (2026-12-16): the demo's `ArcPlate`, and a lever from a graph with a slit and a cross hole cut through its arcs | manifold in SMLib, volumes within 3e-9; pass its level 2 checks and NVIDIA's Python validator. SMLib's areas differ by up to 2e-5; worked out by hand, ours agree to all 13 digits |
+| Revolved arcs (2026-12-16): the demo's knob, barrel and dome, whole, as part turns and drilled, and 12 barrels of three curvatures cut by rods and planes | 19 / 19 manifold in SMLib, volumes within 4e-7; pass its level 2 checks and NVIDIA's Python validator. SMLib's areas differ by up to 1.6e-4; our volumes and areas match Pappus's rule and fine slicing in the tests |
+| Finishing, sweeps, lofts, threads, pointed tips, smooth outlines, text and the part library (2026-12-16; `shapes_demo`, 28 parts, with the 33 of `demo`) | 61 / 61 files manifold in SMLib, and pass its level 2 checks and NVIDIA's Python validator; volumes within 4e-7. The 28 also go to OpenUSD and back as `.usdc` unchanged |
+| Curved booleans again after the changes to pointed tips and to how faces are cut (2026-12-16, `CURVED_FIRST=7300000 CURVED_CASES=20000`) | none wrong; 39 / 39 against SMLib |
 | Random solids loaded into SMLib | 1200 / 1200 files, volumes within 1.1e-5 (SMLib's integration error), apart from two solids smaller than 1e-5 that print with too few digits to compare |
 | Random solids, SMLib's level 2 checks | 1198 / 1200 files; 400 / 400 on the third seed. The 2 others each have a sliver about 0.1 to 0.5 across, where SMLib finds gaps of 2 to 4 µm; in one it has only flat and spherical faces, exact to rounding |
 | Random solids, NVIDIA's Python validator (third seed) | 350 / 400 files; see below for the 50 |
@@ -463,20 +536,46 @@ depends on it), under 1 ms for the battery; 18 ms of interface code per frame
    BrepArrays, revolving less than a full turn.
    Booleans with curved faces at any angle are done too, with ellipses,
    traced crossing curves and trimmed curved faces.
-   Still to do: faces that touch without crossing (now refused).
+   Outlines with arcs and rounded corners are done, extruded and revolved.
+   Pointed tips, smooth curves, fillets, chamfers, shells, sweeps, lofts,
+   threads and text are done. Still to do: fillets where curved faces cross
+   at a slant; closed sweeps; lofts with smooth sides and holes; faces that touch without crossing (now
+   refused); finer triangles on long gentle arcs, in the preview and STL.
 4. Done: `Graph::from_text`, so the AI can write whole definitions; it also
    powers save/load and undo.
 5. Started: LLM tool calling over the graph command API, with a validation
-   feedback loop (`node_graph::command`, `cad_app/src/ai.rs`), and a fixed set
-   of prompts with a scorer (`measure_ai`). Still to do: run it with a key,
+   feedback loop, reusable parts, goals and a part library (`node_graph::command`, `cad_app/src/ai.rs`), and a fixed set
+   of prompts with a scorer (`measure_ai`). `measure_ai --claude-code`
+   measures Claude Code with the MCP tools instead, on a subscription (2026-12-16:
+   `plate` and `washer` right, 1 run each). Still to do: run it with a key,
    record the rates here, and fix what the failures show.
 6. Started: `cad_app` with a node canvas, 3D preview, menus, save/load,
-   undo/redo, export, examples, autosave, preview toggles and a wgpu
-   depth-buffered viewport. Still to do: try these by hand; recompute off the
-   interface thread, so that large parts do not stop the window.
+   undo/redo, export, examples, autosave, preview toggles, a wgpu
+   depth-buffered viewport, and computing off the interface thread. Still to
+   do: try these by hand.
 7. Done: the 17 validator rules between arrays and geometry.
 8. Done: binary `.usdc` files, read and written without other libraries.
 9. Done: material bindings, of a whole BrepArray and of subsets (which faces or
    Breps use which material), are read and written in both formats. The
    materials themselves are not written, only an empty `over` at each path, so
    layer the file with the one that defines them.
+10. Planned (noted 2026-12-16, none started): make Solidweave faster and cheaper
+    for an AI to drive. Measured on `measure_ai --claude-code plate`: the guide
+    takes about 7,500 tokens, tool descriptions and Claude Code's own
+    instructions about 9,300, and all that the AI wrote 471, in five tool calls.
+    Measure the same prompts before and after each change. In the order to do them:
+    1. A short guide: the key rules and one line per node, with a tool to look
+       up a node's details. Guess: about 2,000 tokens.
+    2. One `build` call that opens the file, writes the part, checks it and
+       returns its measurements, with a small picture only if asked.
+    3. Facts in place of pictures: holes with their size and place, the
+       thinnest wall, and so on.
+    4. Bigger building blocks, such as `Enclosure` and `PlateWithHoles`, one line
+       in place of 5 to 15 nodes.
+    5. Errors that say what would work: "the largest radius here is 4.8".
+    6. A personal library: parts saved in one design, usable in all others.
+    7. A shorter way to write parts, such as `plate = Extrude(Rectangle(80, 50), 6)`,
+       with the Sliders and ids made by the program.
+    8. Stated goals (size, number of holes, weight) that are checked on every edit.
+    9. Click to point: a face or edge clicked in the editor is passed to the AI
+       as a pick.

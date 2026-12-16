@@ -8,6 +8,7 @@
 pub mod ai;
 pub mod document;
 pub mod mcp;
+pub mod claude_code;
 pub mod measure;
 pub mod prompts;
 pub mod render;

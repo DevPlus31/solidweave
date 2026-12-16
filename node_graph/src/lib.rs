@@ -2,29 +2,47 @@
 //!
 //!   value.rs : data on wires (every port carries a list)
 //!   nodes.rs : node types + longest-list matching
+//!   pattern.rs: rows, rings and mirror images of solids; joining and cutting lists
 //!   graph.rs : wiring, type/cycle checks, cached incremental evaluation, text form
 //!   kernel.rs: the geometry backend behind every node (mini_brep by default)
 //!   formula.rs: constants and arithmetic on number inputs
+//!   part.rs  : reusable parts, which are graphs themselves
 //!   text.rs  : reading a graph back from its text form
 //!   fit.rs   : do the parts overlap, now and over the sliders' ranges
+//!   goal.rs  : the slider value that gives a part a wanted weight, volume or size
+//!   standard.rs: sizes of metric screws, nuts and bearings, and a library of parts
 //!   command.rs: named edits for an AI, and the check report it reads back
 
 pub mod changes;
 pub mod command;
 pub mod fit;
 mod formula;
+mod goal;
 pub mod graph;
 pub mod kernel;
+pub mod letters;
 pub mod nodes;
+pub mod part;
+mod pattern;
+pub mod path;
+pub mod pick;
+mod shape;
+pub mod standard;
 pub mod text;
 pub mod value;
 
 pub use changes::Results;
 pub use command::{Command, Report, catalog};
 pub use fit::FitReport;
+pub use goal::Goal;
 pub use graph::{Graph, NodeId, Wire};
 pub use kernel::{BooleanOp, Kernel, MiniBrep, Solid};
 pub use nodes::*;
+pub use part::Part;
+pub use standard::library_parts;
+pub use pattern::*;
+pub use shape::*;
+pub use path::{Path, PathPoint};
 pub use value::{Data, Kind, Value};
 
 /// Convenience for building sliders.
@@ -84,6 +102,77 @@ mod tests {
         // width slider, Rectangle, Extrude, Volume, MassAdd = 5 (not depth, Series, its sliders)
         assert_eq!(g.last_solve_count, 5);
         assert_eq!(numbers(g.output(sum, 0)), vec![120.0]);
+    }
+
+    #[test]
+    fn a_clone_is_evaluated_apart_and_adopted() {
+        let (mut g, [w, .., sum]) = tower();
+        g.set_number(w, 4.0).unwrap();
+        let mut copy = g.clone();
+        assert!(std::thread::scope(|s| s.spawn(|| copy.evaluate_while(|| true)).join().unwrap()));
+        assert!(g.is_stale() && copy.stamp() == g.stamp());
+        g.adopt(copy);
+        assert!(!g.is_stale());
+        assert_eq!(numbers(g.output(sum, 0)), vec![120.0]);
+        g.evaluate();
+        assert_eq!(g.last_solve_count, 0);
+    }
+
+    #[test]
+    fn nothing_out_of_date_is_adopted() {
+        let (mut g, [w, .., sum]) = tower();
+        let mut copy = g.clone();
+        copy.evaluate();
+        // Edited while the clone was being evaluated, with the clone still there.
+        g.set_number(w, 4.0).unwrap();
+        assert!(copy.stamp() != g.stamp());
+        g.adopt(copy.clone());
+        assert!(g.is_stale());
+        assert_eq!(numbers(g.output(sum, 0)), vec![60.0], "the old result until the new one is there");
+        g.evaluate();
+        assert_eq!(g.last_solve_count, 5, "the rest was adopted");
+        assert_eq!(numbers(g.output(sum, 0)), vec![120.0]);
+        // Nor does the clone see the edit, or another graph take its results.
+        copy.evaluate();
+        assert_eq!(numbers(copy.output(sum, 0)), vec![60.0]);
+        let mut other = Graph::from_text(&g.to_text()).unwrap();
+        other.adopt(g);
+        assert!(other.node_ids().iter().all(|&id| other.output(id, 0).is_empty()));
+    }
+
+    #[test]
+    fn an_evaluation_can_be_stopped_and_taken_up_again() {
+        let (mut g, [.., sum]) = tower();
+        for id in g.node_ids() {
+            let _ = g.set_number(id, 2.0); // the sliders take it, the rest refuse
+        }
+        let mut all = g.clone();
+        all.evaluate();
+        let left = std::cell::Cell::new(3u32);
+        assert!(!g.evaluate_while(|| left.replace(left.get().saturating_sub(1)) > 0));
+        assert!(g.is_stale() && g.last_solve_count == 3);
+        g.evaluate();
+        assert_eq!(g.last_solve_count, all.last_solve_count - 3);
+        assert_eq!(g.output(sum, 0).len(), 1);
+    }
+
+    #[test]
+    fn the_stamp_tells_edits_that_can_change_results() {
+        let (mut g, [w, .., sum]) = tower();
+        let mut last = g.stamp();
+        let mut changed = |g: &Graph| std::mem::replace(&mut last, g.stamp()) != g.stamp();
+        g.set_label(w, "width").unwrap();
+        g.evaluate();
+        assert!(g.set_number(sum, 1.0).is_err());
+        assert!(!changed(&g));
+        g.set_number(w, 4.0).unwrap();
+        assert!(changed(&g));
+        g.evaluate();
+        // Nothing needs recomputing, but the results are others.
+        g.remove_node(sum).unwrap();
+        assert!(changed(&g) && !g.is_stale());
+        g.add_node(create("Sphere").unwrap());
+        assert!(changed(&g));
     }
 
     #[test]
@@ -355,6 +444,43 @@ mod tests {
     }
 
     #[test]
+    fn revolve_takes_outlines_with_arcs_and_rounded_corners() {
+        let pi = std::f64::consts::PI;
+        // A knob whose rim and dome follow sliders. The dome is a cap of a
+        // ball of radius b, as the description of Revolve says.
+        let b = "(n0.N * n0.N + n1.N * n1.N) / (2 * n1.N)";
+        let text = format!(
+            "n0 = Slider(value=20, range=5..40)\nn1 = Slider(value=8, range=1..20)\n\
+             n2 = Outline(path=[(0, -6), (n0.N, -6, 2), (n0.N, 0), arc(n0.N / 2, n1.N - {b} + sqrt({b} * {b} - n0.N * n0.N / 4)), (0, n1.N)])\n\
+             n3 = Revolve(profile=n2.P)"
+        );
+        let mut g = Graph::from_text(&text).unwrap();
+        // Pappus: the rounded edge takes off a square less a quarter disc,
+        // whose centre of area is r (10 - 3 pi) / (12 - 3 pi) from its corner.
+        let edge = |r: f64| (4.0 - pi) * 2.0 * pi * (r - 2.0 * (10.0 - 3.0 * pi) / (12.0 - 3.0 * pi));
+        let knob = |r: f64, h: f64| pi * r * r * 6.0 - edge(r) + pi * h * (3.0 * r * r + h * h) / 6.0;
+        for (r, h) in [(20.0, 8.0), (11.0, 11.0), (33.0, 1.5), (7.0, 4.0)] {
+            g.set_number(NodeId(0), r).unwrap();
+            g.set_number(NodeId(1), h).unwrap();
+            g.evaluate();
+            assert_eq!(g.error(NodeId(3)), None);
+            let volume = solid_volume(&g, NodeId(3));
+            assert!((volume - knob(r, h)).abs() < 1e-8 * volume, "{r} {h}: {volume} not {}", knob(r, h));
+        }
+        // An arc that arrives at a slant makes a point: between this dome and
+        // the cone of the same height.
+        let dome = |arc: &str| {
+            let mut g = Graph::from_text(&format!("n0 = Outline(path=[(0, 0), (20, 0), {arc}, (0, 8)])\nn1 = Revolve(profile=n0.P)")).unwrap();
+            g.evaluate();
+            g
+        };
+        let g = dome("arc(11, 5)");
+        assert_eq!(g.error(NodeId(1)), None);
+        let (cone, cap) = (pi * 400.0 * 8.0 / 3.0, pi * 8.0 * (1200.0 + 64.0) / 6.0);
+        assert!((cone + 1.0..cap).contains(&solid_volume(&g, NodeId(1))));
+    }
+
+    #[test]
     fn revolve_takes_an_angle_in_degrees() {
         let build = |angle: f64| {
             let text = format!("n0 = Rectangle()\nn1 = Slider(value={angle}, range=-10..400)\nn2 = Revolve(profile=n0.R, angle=n1.N)");
@@ -468,7 +594,7 @@ mod tests {
     #[test]
     fn registry_creates_every_listed_node_by_name() {
         for name in NODE_NAMES {
-            assert_eq!(create(name).map(|n| n.name()), Some(name));
+            assert!(create(name).is_some_and(|n| n.name() == name), "{name}");
         }
         assert!(create("Teleport").is_none());
         assert_eq!(library().len(), NODE_NAMES.len());

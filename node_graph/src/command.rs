@@ -9,17 +9,21 @@
 //! makes and what is wrong. That report is the feedback loop: the AI fixes
 //! its own mistakes from it.
 
+use crate::goal::Goal;
 use crate::graph::{Graph, NodeId};
 use crate::kernel::Solid;
-use crate::nodes::{NODE_NAMES, NodeType, Port, create, library};
+use crate::nodes::{NODE_NAMES, NodeType, Port, library};
+use crate::part::PartNode;
+use crate::standard::library_parts;
 use crate::value::Value;
 use mini_brep::Ring;
 use std::fmt::{self, Write as _};
+use std::sync::Arc;
 
 /// One edit, as an AI tool call describes it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    /// A new node of a type in `NODE_NAMES`. The reply gives its id.
+    /// A new node of a type in `NODE_NAMES`, or a part. The reply gives its id.
     AddNode { name: String },
     /// Removes a node and every wire to or from it.
     RemoveNode { node: NodeId },
@@ -34,6 +38,12 @@ pub enum Command {
     SetSlider { node: NodeId, value: f64, range: Option<(f64, f64)> },
     /// Names a node for its readers; an empty name removes it.
     SetName { node: NodeId, name: String },
+    /// Defines a reusable part, or redefines it everywhere it is used; see
+    /// `part`. `body` is a graph's text.
+    DefinePart { name: String, about: String, body: String },
+    RemovePart { name: String },
+    /// Finds and sets the slider value that reaches a goal.
+    Reach(Goal),
 }
 
 /// The problem of a graph without results.
@@ -46,14 +56,17 @@ impl Graph {
     pub fn apply(&mut self, command: &Command) -> Result<String, String> {
         match command {
             Command::AddNode { name } => {
-                let ty = create(name)
-                    .ok_or_else(|| format!("there is no node type '{name}'; the types are: {}", NODE_NAMES.join(", ")))?;
+                let ty = self.create(name).ok_or_else(|| {
+                    let own = library_parts().iter().chain(self.parts()).map(|p| p.name());
+                    let names: Vec<&str> = NODE_NAMES.into_iter().chain(own).collect();
+                    format!("there is no node type '{name}'; the types are: {}", names.join(", "))
+                })?;
                 let summary = signature(ty.as_ref());
                 let id = self.add_node(ty);
                 Ok(format!("added n{} = {summary}", id.0))
             }
             Command::RemoveNode { node } => {
-                let name = self.type_of(*node)?.name();
+                let name = self.type_of(*node)?.name().to_string();
                 self.remove_node(*node)?;
                 Ok(format!("removed n{} ({name})", node.0))
             }
@@ -98,6 +111,18 @@ impl Graph {
                 let name = self.label(*node).map_or(String::new(), |l| format!("name=\"{l}\", "));
                 Ok(format!("n{} = Slider({name}value={value}, range={lo}..{hi})", node.0))
             }
+            Command::DefinePart { name, about, body } => {
+                let was_there = self.parts().iter().any(|p| p.name() == name);
+                self.define_part(name, about, body).map_err(|e| format!("cannot define {name}: {e}"))?;
+                let made = signature(self.create(name).expect("just defined").as_ref());
+                let users = self.node_ids().into_iter().filter(|id| self.node_type(*id).is_some_and(|t| t.name() == name)).count();
+                Ok(if was_there { format!("redefined {made}; used by {users} nodes") } else { format!("defined {made}") })
+            }
+            Command::RemovePart { name } => {
+                self.remove_part(name).map_err(|e| format!("cannot remove part {name}: {e}; remove the nodes that use it first"))?;
+                Ok(format!("removed part {name}"))
+            }
+            Command::Reach(goal) => self.reach(goal),
             Command::SetName { node, name } => {
                 self.type_of(*node)?;
                 self.set_label(*node, name)?;
@@ -246,11 +271,12 @@ impl fmt::Display for Report {
     }
 }
 
-/// Every node type with its ports and description: what an AI is shown so
-/// it knows what it can build.
+/// Every node type with its ports and description, then the library's parts:
+/// what an AI is shown so it knows what it can build.
 pub fn catalog() -> String {
     let mut s = String::new();
-    for ty in library() {
+    let parts = || library_parts().iter().map(|p| Box::new(PartNode(Arc::clone(p))) as Box<dyn NodeType>);
+    for ty in library().into_iter().chain(parts()) {
         let _ = writeln!(s, "{}\n    {}", signature(ty.as_ref()), ty.description());
     }
     s
@@ -277,12 +303,14 @@ fn describe(value: &Value) -> String {
         Value::Profile(p) => {
             let ring = |r: &Ring| match r {
                 Ring::Circle { center, radius } => format!("circle at ({}, {}) radius {}", num(center.x), num(center.y), num(*radius)),
-                Ring::Polygon(pts) => {
-                    let span = |f: fn(&mini_brep::Vec3) -> f64| {
-                        let (lo, hi) = pts.iter().map(f).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), c| (lo.min(c), hi.max(c)));
-                        format!("{} to {}", num(lo), num(hi))
+                r => {
+                    let corners = r.corners().expect("not a circle");
+                    let arcs = match corners.iter().filter(|c| c.bulge != 0.0).count() {
+                        0 => String::new(),
+                        n => format!(" and {n} arc{}", if n == 1 { "" } else { "s" }),
                     };
-                    format!("{} corners, x {}, y {}", pts.len(), span(|p| p.x), span(|p| p.y))
+                    let ([x0, y0], [x1, y1]) = r.bounds();
+                    format!("{} corners{arcs}, x {} to {}, y {} to {}", corners.len(), num(x0), num(x1), num(y0), num(y1))
                 }
             };
             let mut s = format!("profile: {}", ring(&p.outer));
@@ -316,7 +344,7 @@ pub(crate) fn describe_solid(solid: &dyn Solid) -> String {
 
 fn port_index(ports: &[Port], name: &str, node: NodeId, what: &str) -> Result<usize, String> {
     ports.iter().position(|p| p.name == name).ok_or_else(|| {
-        let names: Vec<&str> = ports.iter().map(|p| p.name).collect();
+        let names: Vec<&str> = ports.iter().map(|p| p.name.as_ref()).collect();
         let list = if names.is_empty() { "none".to_string() } else { names.join(", ") };
         format!("n{} has no {what} '{name}'; its {what}s are: {list}", node.0)
     })
@@ -407,6 +435,35 @@ mod tests {
             let report = Graph::from_text(&text).unwrap().check();
             assert!(report.notes.is_empty() && !report.to_string().contains("Notes"), "{report}");
         }
+    }
+
+    #[test]
+    fn parts_are_defined_changed_and_removed() {
+        let mut g = Graph::new();
+        let define = |g: &mut Graph, body: &str| g.apply(&Command::DefinePart { name: "Peg".into(), about: "a pin".into(), body: body.into() });
+        let body = "n0 = Slider(name=\"length\", value=5, range=1..20)\nn1 = Circle(radius=2)\nn2 = Extrude(profile=n1.C, height=n0.N)";
+        assert_eq!(define(&mut g, body), Ok("defined Peg(length: Number = 5) -> S: Solid".into()));
+        let peg = add(&mut g, "Peg");
+        g.apply(&Command::SetInput { node: peg, input: "length".into(), value: "10".into() }).unwrap();
+        let volume = |g: &mut Graph| {
+            g.evaluate();
+            g.solids_of(peg)[0].volume() / std::f64::consts::PI
+        };
+        assert!((volume(&mut g) - 40.0).abs() < 1e-9);
+        // Every use follows a new definition.
+        let reply = define(&mut g, &body.replace("radius=2", "radius=3")).unwrap();
+        assert!(reply.starts_with("redefined Peg(") && reply.ends_with("used by 1 nodes"), "{reply}");
+        assert!((volume(&mut g) - 90.0).abs() < 1e-9);
+        // One that no longer fits is refused whole, and so is a removal.
+        let text = g.to_text();
+        let e = define(&mut g, &body.replace("length", "height")).unwrap_err();
+        assert!(e.contains("Peg has no setting 'length'"), "{e}");
+        assert!(g.apply(&Command::RemovePart { name: "Peg".into() }).unwrap_err().contains("remove the nodes that use it first"));
+        assert!(define(&mut g, "end\nn0 = Sphere()").unwrap_err().contains("only the lines between"));
+        assert_eq!(g.to_text(), text);
+        g.apply(&Command::RemoveNode { node: peg }).unwrap();
+        g.apply(&Command::RemovePart { name: "Peg".into() }).unwrap();
+        assert_eq!(g.to_text(), "");
     }
 
     #[test]
@@ -579,7 +636,7 @@ mod tests {
     #[test]
     fn catalog_lists_every_node_type_with_ports() {
         let c = catalog();
-        assert_eq!(c.lines().count(), 2 * NODE_NAMES.len());
+        assert_eq!(c.lines().count(), 2 * (NODE_NAMES.len() + library_parts().len()));
         assert!(c.contains("Extrude(profile: Profile, height: Number = 1) -> S: Solid\n    Extrude a profile"));
         assert!(c.contains("Slider() -> N: Number [value=1, range=0..10]"));
         assert!(c.contains("Volume(solid: Solid) -> V: Number, A: Number"));

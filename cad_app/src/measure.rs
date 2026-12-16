@@ -188,7 +188,7 @@ pub struct Usage {
 }
 
 impl Usage {
-    fn of(reply: &Value) -> Self {
+    pub(crate) fn of(reply: &Value) -> Self {
         let n = |key: &str| reply["usage"][key].as_u64().unwrap_or(0);
         Self {
             input: n("input_tokens"),

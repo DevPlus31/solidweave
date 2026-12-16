@@ -22,7 +22,7 @@ const MAX_ALIKE: usize = 5;
 pub struct Results(BTreeMap<NodeId, Made>);
 
 struct Made {
-    type_name: &'static str,
+    type_name: String,
     title: String,
     solids: Vec<Arc<dyn Solid>>,
 }
@@ -79,7 +79,7 @@ impl Graph {
         self.evaluate();
         let mut made: BTreeMap<NodeId, Made> = BTreeMap::new();
         for (id, solid) in self.result_solids() {
-            let type_name = self.node_type(id).expect("live node").name();
+            let type_name = self.node_type(id).expect("live node").name().to_string();
             made.entry(id).or_insert_with(|| Made { type_name, title: self.title(id), solids: Vec::new() }).solids.push(solid);
         }
         Results(made)

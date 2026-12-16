@@ -4,7 +4,7 @@
 //!
 //! Usage: cargo run --example demo -- <output dir> [NVIDIA .usda files...]
 
-use mini_brep::{BooleanOp, Brep, Profile, Ring, Vec3};
+use mini_brep::{BooleanOp, Brep, Corner, Profile, Ring, Vec3};
 use usd_brep::convert::{ExportOptions, from_mini_brep, to_mini_brep};
 use usd_brep::validate::{is_valid, validate};
 use usd_brep::BrepArray;
@@ -56,6 +56,11 @@ fn main() {
         .collect();
     let cube = |min: f64, size: f64| Brep::make_box(Vec3::new(min, min, min), size, size, size);
     let hollow = cube(0.0, 20.0).boolean(&cube(4.0, 12.0), BooleanOp::Difference).unwrap();
+    // Half cross-sections to spin: (x, y, how the side after it bends).
+    let corner = |x, y, bulge| mini_brep::Corner { point: p(x, y), bulge };
+    let quarter = 2f64.sqrt() - 1.0;
+    let knob = [corner(0.0, 0.0, 0.0), corner(6.0, 0.0, 0.0), corner(6.0, 4.0, -quarter), corner(8.0, 6.0, 0.0), corner(10.0, 6.0, 0.0), corner(10.0, 8.0, quarter), corner(4.0, 14.0, 0.0), corner(0.0, 14.0, 0.0)];
+    let barrel = [corner(0.0, 0.0, 0.0), corner(15.0, 0.0, 0.2), corner(15.0, 30.0, 0.0), corner(12.0, 30.0, -0.2), corner(12.0, 2.0, 0.0), corner(0.0, 2.0, 0.0)];
     let solids = [
         ("Box", Brep::make_box(Vec3::new(0.0, 0.0, 0.0), 20.0, 10.0, 5.0)),
         ("LBracket", Brep::extrude_polygon(&[p(0.0, 0.0), p(30.0, 0.0), p(30.0, 5.0), p(5.0, 5.0), p(5.0, 25.0), p(0.0, 25.0)], 12.0)),
@@ -71,6 +76,14 @@ fn main() {
             },
             6.0,
         )),
+        // Arcs bulging out and in, rounded corners, and a slot.
+        ("ArcPlate", {
+            let c = |x, y, bulge| Corner { point: p(x, y), bulge };
+            let q = (std::f64::consts::PI / 8.0).tan(); // a quarter turn
+            let outer = vec![c(5.0, 0.0, 0.0), c(35.0, 0.0, q), c(40.0, 5.0, 0.0), c(40.0, 20.0, 0.5), c(20.0, 20.0, -0.6), c(0.0, 20.0, 0.0), c(0.0, 5.0, q)];
+            let slot = vec![c(12.0, 4.0, 0.0), c(28.0, 4.0, 1.0), c(28.0, 9.0, 0.0), c(12.0, 9.0, 1.0)];
+            Brep::extrude(&Profile { outer: Ring::Path(outer), holes: vec![Ring::Path(slot)] }, 6.0)
+        }),
         ("Cone", Brep::revolve(&[[0.0, 0.0], [10.0, 0.0], [0.0, 25.0]])),
         ("Sphere", Brep::make_sphere(Vec3::new(0.0, 0.0, 0.0), 10.0)),
         ("Torus", Brep::make_torus(Vec3::new(0.0, 0.0, 0.0), 20.0, 5.0)),
@@ -113,6 +126,23 @@ fn main() {
             let half_space = Brep::make_box(Vec3::new(-50.0, 0.0, -50.0), 100.0, 100.0, 100.0);
             Brep::make_torus(Vec3::new(0.0, 0.0, 0.0), 20.0, 5.0).boolean(&half_space, BooleanOp::Intersection).unwrap()
         }),
+        // Arcs spun round the axis: balls, tori, and tori whose tube reaches
+        // the axis or has its centre beyond it.
+        ("Knob", Brep::revolve_path(&knob)),
+        ("KnobPart", Brep::revolve_path_part(&knob, 4.0)),
+        ("KnobDrilled", {
+            let drill = Brep::make_cylinder(Vec3::new(6.0, 1.0, -20.0), 2.0, 60.0);
+            let across = Brep::make_cylinder(Vec3::new(0.5, -5.0, -20.0), 1.5, 40.0).rotated(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), std::f64::consts::FRAC_PI_2);
+            Brep::revolve_path(&knob).boolean(&drill, BooleanOp::Difference).unwrap().boolean(&across, BooleanOp::Difference).unwrap()
+        }),
+        ("Barrel", Brep::revolve_path(&barrel)),
+        ("BarrelPart", Brep::revolve_path_part(&barrel, 2.0)),
+        ("BarrelDrilled", {
+            let drill = Brep::make_cylinder(Vec3::new(1.0, -15.0, -40.0), 4.0, 80.0).rotated(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), std::f64::consts::FRAC_PI_2);
+            let side = Brep::make_box(Vec3::new(14.0, -50.0, -50.0), 100.0, 100.0, 100.0);
+            Brep::revolve_path(&barrel).boolean(&drill, BooleanOp::Difference).unwrap().boolean(&side, BooleanOp::Difference).unwrap()
+        }),
+        ("Dome", Brep::revolve_path(&[corner(0.0, 0.0, 0.0), corner(10.0, 0.0, 2f64.sqrt() - 1.0), corner(0.0, 10.0, 0.0)])),
         ("HollowBox", hollow.clone()),
         // Two pieces: the hollow box, and a hollow box inside its hollow.
         ("NestedBoxes", hollow.boolean(&cube(6.0, 8.0).boolean(&cube(8.0, 4.0), BooleanOp::Difference).unwrap(), BooleanOp::Union).unwrap()),

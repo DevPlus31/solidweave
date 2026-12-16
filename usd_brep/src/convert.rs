@@ -3,7 +3,9 @@
 //! Export writes exact analytic geometry: planes, cylinders, cones, spheres
 //! and tori, lines, circles and ellipses, with optional UV trim curves
 //! (degree 1 for lines, rational degree 2 for arcs). mini_brep uses the
-//! schema's own parameterisations, so values are copied, not converted.
+//! schema's own parameterisations, so values are copied, not converted. Tori
+//! whose tube reaches the axis are exact NURBS surfaces (`needs_nurbs`), which
+//! import recognises.
 //! The schema has no name for the curve in which two curved surfaces cross:
 //! it is written as a cubic NURBS curve (`BrepCurve3dNurbAPI`) that follows it
 //! within a hundred-millionth of its size, and so are UV curves that are neither
@@ -185,6 +187,53 @@ fn from_the_seam(surface: &Surface, [mut lo, mut hi]: [V2; 2], loops: &mut [Vec<
     (s, [lo, hi])
 }
 
+/// Whether a surface is a torus whose tube's circle reaches its axis, or has
+/// its centre beyond it, as the side of a barrel does. The schema has no form
+/// for the second, as a major radius is positive (BA_521). It has one for the
+/// first, which SMLib builds, but its check of a torus (`SmTorus::AssertValid`)
+/// then compares the turn round the axis with the limits for the turn round
+/// the tube, and calls nearly every such face invalid. Both are written as
+/// NURBS surfaces, which can follow them exactly.
+fn needs_nurbs(s: &Surface) -> bool {
+    matches!(s, Surface::Torus { major_radius, minor_radius, .. } if *major_radius <= minor_radius * (1.0 + 1e-9))
+}
+
+/// Appends the part `lo`..`hi` of a torus as a rational quadratic NURBS
+/// surface. Its knots are the angles u and v, and it agrees with the torus's
+/// own parameters there; between knots they differ a little.
+fn push_nurbs_torus(c: &mut NurbsSurfaces, s: &Surface, [lo, hi]: [V2; 2]) {
+    // Pieces short enough for the control points, where tangents meet, to stay
+    // within 2 % of the surface, as the extent must hold them (BA_465).
+    let pieces = [0, 1].map(|k| ((hi[k] - lo[k]) / (PI / 8.0) - 1e-9).ceil().max(2.0) as usize);
+    // Along one parameter: angle, how far out of the circle, and weight.
+    let line = |k: usize| -> Vec<(f64, f64)> {
+        let half = (hi[k] - lo[k]) / pieces[k] as f64 / 2.0;
+        (0..=2 * pieces[k]).map(|i| (lo[k] + half * i as f64, if i % 2 == 1 { half.cos() } else { 1.0 })).collect()
+    };
+    let (o, a, x) = s.revolution().expect("a torus");
+    let Surface::Torus { major_radius, minor_radius, .. } = *s else { unreachable!("a torus") };
+    let y = a.cross(x);
+    let (along_u, along_v) = (line(0), line(1));
+    for &(u, wu) in &along_u {
+        for &(v, wv) in &along_v {
+            let (rho, h) = (major_radius + minor_radius / wv * v.cos(), minor_radius / wv * v.sin());
+            c.control_vertices.push(v3(o + (x * u.cos() + y * u.sin()) * (rho / wu) + a * h));
+            c.weights.push(wu * wv);
+        }
+    }
+    let knots = |k: usize| {
+        let at = |i: usize| if i == pieces[k] { hi[k] } else { lo[k] + (hi[k] - lo[k]) * i as f64 / pieces[k] as f64 };
+        let inner = (1..pieces[k]).flat_map(move |i| [at(i); 2]);
+        [lo[k]; 3].into_iter().chain(inner).chain([hi[k]; 3]).collect::<Vec<f64>>()
+    };
+    c.u_knots.extend(knots(0));
+    c.v_knots.extend(knots(1));
+    c.u_order.push(3);
+    c.v_order.push(3);
+    c.u_vertex_count.push(along_u.len() as u32);
+    c.v_vertex_count.push(along_v.len() as u32);
+}
+
 /// Convert a closed `mini_brep` solid into a BrepArray with one Brep for each
 /// separate piece, usually one.
 pub fn from_mini_brep(solid: &Brep, name: &str, opts: &ExportOptions) -> BrepArray {
@@ -211,7 +260,7 @@ pub fn from_mini_brep(solid: &Brep, name: &str, opts: &ExportOptions) -> BrepArr
 /// packed Brep after Brep, but indices count from the start of the array.
 fn push_piece(b: &mut BrepArray, solid: &Brep, opts: &ExportOptions) {
     let (first_vertex, first_edge, first_face) = (b.vertex_point_type.len(), b.edge_curve_type.len(), b.face_surface_type.len());
-    let first_control = b.edge_nurbs.control_vertices.len();
+    let (first_control, first_net) = (b.edge_nurbs.control_vertices.len(), b.surface_nurbs.control_vertices.len());
 
     // Vertices
     for v in &solid.vertices {
@@ -314,8 +363,14 @@ fn push_piece(b: &mut BrepArray, solid: &Brep, opts: &ExportOptions) {
         };
         let (surface, range) = from_the_seam(&face.surface, range, &mut uv_loops);
         b.face_range.extend(range);
-        let uv_loops = (face.uv_rect.is_none() && uv_loops.iter().all(|lp| is_connected(lp))).then_some(uv_loops);
+        // UV curves run in the torus's own parameters, so a NURBS one has none.
+        let as_nurbs = needs_nurbs(&surface);
+        let uv_loops = (face.uv_rect.is_none() && !as_nurbs && uv_loops.iter().all(|lp| is_connected(lp))).then_some(uv_loops);
         match surface {
+            _ if as_nurbs => {
+                b.face_surface_type.push(SurfaceType::Nurbs);
+                push_nurbs_torus(&mut b.surface_nurbs, &surface, range);
+            }
             Surface::Plane { origin, normal } => {
                 b.face_surface_type.push(SurfaceType::Plane);
                 b.planes.origin.push(v3(origin));
@@ -416,9 +471,9 @@ fn push_piece(b: &mut BrepArray, solid: &Brep, opts: &ExportOptions) {
     let diag = (0..3).map(|a| (hi[a] - lo[a]).powi(2)).sum::<f64>().sqrt();
     let tol = 1e-6 * diag.max(1.0);
     for a in 0..3 {
-        // It must hold the edges' control points too (BA_365), which may lie
-        // a little outside the curves they shape.
-        for p in &b.edge_nurbs.control_vertices[first_control..] {
+        // It must hold the control points of edges and surfaces too (BA_365,
+        // BA_465), which may lie a little outside the curves they shape.
+        for p in b.edge_nurbs.control_vertices[first_control..].iter().chain(&b.surface_nurbs.control_vertices[first_net..]) {
             lo[a] = lo[a].min(p[a]);
             hi[a] = hi[a].max(p[a]);
         }
@@ -554,7 +609,7 @@ impl Entities<'_> {
             return Err(refuse("along which a face meets itself"));
         }
         let surface = |f: usize| match self.surfaces.get(f) {
-            Some((SurfaceType::Nurbs, k)) => self.flat_net(*k),
+            Some((SurfaceType::Nurbs, k)) => self.torus_net(*k, f).map(|t| t.0).or_else(|| self.flat_net(*k)),
             Some((kind, k)) => analytic_surface(self.b, kind, *k),
             None => None,
         };
@@ -579,6 +634,85 @@ impl Entities<'_> {
         let sizes: Vec<usize> = s.u_vertex_count.iter().zip(&s.v_vertex_count).map(|(&u, &v)| u as usize * v as usize).collect();
         let first: usize = sizes.get(..k)?.iter().sum();
         s.control_vertices.get(first..first + sizes.get(k)?)
+    }
+
+    /// The k-th NURBS surface at (u, v).
+    fn net_point(&self, k: usize, u: f64, v: f64) -> Option<Vec3> {
+        let s = &self.b.surface_nurbs;
+        let before = |n: &[u32], o: &[u32]| n[..k].iter().zip(o).map(|(n, o)| (n + o) as usize).sum::<usize>();
+        let (nu, nv) = (*s.u_vertex_count.get(k)? as usize, *s.v_vertex_count.get(k)? as usize);
+        let (ou, ov) = (*s.u_order.get(k)? as usize, *s.v_order.get(k)? as usize);
+        let first: usize = s.u_vertex_count[..k].iter().zip(&s.v_vertex_count).map(|(&u, &v)| u as usize * v as usize).sum();
+        let (u0, v0) = (before(&s.u_vertex_count, &s.u_order), before(&s.v_vertex_count, &s.v_order));
+        let (u_knots, v_knots) = (s.u_knots.get(u0..u0 + nu + ou)?, s.v_knots.get(v0..v0 + nv + ov)?);
+        // Each row of points at v, with its weight, makes a curve along u.
+        let ones = vec![1.0; nv];
+        let row = |i: usize| -> Option<[f64; 4]> {
+            let at = first + i * nv..first + (i + 1) * nv;
+            let cvs: Vec<[f64; 4]> =
+                s.control_vertices.get(at.clone())?.iter().zip(s.weights.get(at)?).map(|(p, &w)| [p[0] * w, p[1] * w, p[2] * w, w]).collect();
+            crate::validate::nurbs_eval(ov, v_knots, &cvs, &ones, v)
+        };
+        let rows: Vec<[f64; 4]> = (0..nu).map(row).collect::<Option<_>>()?;
+        let [x, y, z, w] = crate::validate::nurbs_eval(ou, u_knots, &rows, &vec![1.0; nu], u)?;
+        Some(Vec3::new(x / w, y / w, z / w))
+    }
+
+    /// The k-th NURBS surface, of face `f`, as a torus if it is a circle's arc
+    /// turned round an axis, the way `push_nurbs_torus` writes one: u round the
+    /// axis and v round the tube. Also the range of the face in its (u, v).
+    fn torus_net(&self, k: usize, f: usize) -> Option<(Surface, [V2; 2])> {
+        let [lo, hi] = *self.b.face_range.get(2 * f..2 * f + 2)? else { return None };
+        let at = |i: f64, j: f64| self.net_point(k, lo[0] + (hi[0] - lo[0]) * i, lo[1] + (hi[1] - lo[1]) * j);
+        // The centre of the circle through three points, and its axis.
+        let circle = |p: [Vec3; 3]| -> Option<(Vec3, Vec3)> {
+            let (a, b) = (p[1] - p[0], p[2] - p[0]);
+            let n = a.cross(b);
+            let l2 = n.dot(n);
+            (l2.sqrt() > 1e-9 * a.dot(a).max(b.dot(b))).then(|| (p[0] + (n.cross(a) * b.dot(b) + b.cross(n) * a.dot(a)) * (0.5 / l2), n.normalize()))
+        };
+        const THIRD: f64 = 1.0 / 3.0;
+        let start = at(0.0, 0.0)?;
+        let (middle, axis) = circle([start, at(THIRD, 0.0)?, at(2.0 * THIRD, 0.0)?])?;
+        let (center, across) = circle([start, at(0.0, 0.5)?, at(0.0, 1.0)?])?;
+        let ref_dir = (start - middle).normalize();
+        // v runs from outwards to upwards.
+        if across.dot(ref_dir.cross(axis)) < 1.0 - 1e-6 {
+            return None;
+        }
+        let origin = middle + axis * (center - middle).dot(axis);
+        let s = Surface::Torus {
+            origin,
+            axis,
+            ref_dir,
+            major_radius: (center - origin).dot(ref_dir),
+            minor_radius: (start - center).length(),
+        };
+        // All of it, with both angles always growing.
+        const STEPS: usize = 12;
+        let size = (start - center).length().max((start - middle).length()).min(1e3 * (at(0.0, 1.0)? - start).length());
+        let step = |from: f64, to: f64| (to - from) - ((to - from) / TAU).round() * TAU;
+        let (mut range, mut last) = ([[0.0, s.uv_of(start)[1]]; 2], [[0.0, s.uv_of(start)[1]]; 2]);
+        for i in 0..=STEPS {
+            for j in 0..=STEPS {
+                let p = at(i as f64 / STEPS as f64, j as f64 / STEPS as f64)?;
+                if s.distance(p) > 1e-9 * size.max(1.0) {
+                    return None;
+                }
+                let uv = s.uv_of(p);
+                for (side, kept, moving) in [(0, j, i), (1, i, j)] {
+                    if kept == 0 && moving > 0 {
+                        let by = step(last[side][side], uv[side]);
+                        if by <= 0.0 {
+                            return None;
+                        }
+                        range[1][side] += by;
+                        last[side] = uv;
+                    }
+                }
+            }
+        }
+        Some((s, range))
     }
 
     /// The plane of the k-th NURBS surface if it is flat, facing either way.
@@ -792,8 +926,15 @@ pub fn to_mini_brep(b: &BrepArray, brep: usize) -> Result<Brep, ImportError> {
                 return Err(ImportError::Invalid(format!("face {f} has no loops")));
             }
             let outer = loops.remove(0);
+            let mut nurbs_range = None;
             let (surface, sense) = match surfaces.get(f) {
-                Some((SurfaceType::Nurbs, k)) => (entities.plane_through(&out, &outer, f, *k)?, true),
+                Some((SurfaceType::Nurbs, k)) => match entities.torus_net(*k, f) {
+                    Some((torus, range)) => {
+                        nurbs_range = Some(range);
+                        (torus, sense)
+                    }
+                    None => (entities.plane_through(&out, &outer, f, *k)?, true),
+                },
                 Some((kind, k)) => (
                     analytic_surface(b, kind, *k).ok_or_else(|| ImportError::Unsupported(format!("face {f} has surface {kind:?}")))?,
                     sense,
@@ -802,6 +943,7 @@ pub fn to_mini_brep(b: &BrepArray, brep: usize) -> Result<Brep, ImportError> {
             };
             let rect = match (b.face_trim_type.get(f), b.face_range.get(2 * f..2 * f + 2)) {
                 _ if matches!(surface, Surface::Plane { .. }) || !loops.is_empty() => None,
+                (Some(TrimType::Rectangular), _) if nurbs_range.is_some() => nurbs_range,
                 (Some(TrimType::Rectangular), Some(r)) => {
                     let turned_over = surfaces.get(f).is_some_and(|(t, k)| *t == SurfaceType::Cone && b.cones.semi_angle[*k] < 0.0);
                     Some(if turned_over { [[TAU - r[1][0], -r[1][1]], [TAU - r[0][0], -r[0][1]]] } else { [r[0], r[1]] })
@@ -1177,6 +1319,47 @@ mod tests {
                 assert_eq!(b.face_trim_type[f], expected, "{name} face {f}");
             }
         }
+    }
+
+    /// Corners (x, y, bulge) of a half cross-section.
+    fn outline(corners: &[[f64; 3]]) -> Vec<mini_brep::Corner> {
+        corners.iter().map(|c| mini_brep::Corner { point: Vec3::new(c[0], c[1], 0.0), bulge: c[2] }).collect()
+    }
+
+    #[test]
+    fn revolved_arcs_survive_the_round_trip() {
+        let quarter = 2f64.sqrt() - 1.0;
+        let shapes = [
+            ("knob", outline(&[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 3.0, quarter], [4.0, 9.0, 0.0], [0.0, 9.0, 0.0]])),
+            ("barrel", outline(&[[0.0, 0.0, 0.0], [15.0, 0.0, 0.2], [15.0, 30.0, 0.0], [0.0, 30.0, 0.0]])),
+            ("hollow barrel", outline(&[[12.0, 0.0, 0.0], [15.0, 0.0, 0.2], [15.0, 30.0, 0.0], [12.0, 30.0, -0.2]])),
+            ("neck", outline(&[[3.0, 0.0, 0.0], [8.0, 0.0, -0.4], [8.0, 9.0, 0.0], [3.0, 9.0, 0.0]])),
+            ("dome", outline(&[[0.0, 0.0, 0.0], [5.0, 0.0, quarter], [0.0, 5.0, 0.0]])),
+        ];
+        let drill = Brep::make_cylinder(Vec3::new(0.4, 4.0, -30.0), 1.5, 60.0).rotated(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), FRAC_PI_2);
+        for (name, c) in &shapes {
+            let (full, part) = (Brep::revolve_path(c), Brep::revolve_path_part(c, 2.5));
+            let drilled = full.boolean(&drill.translated(Vec3::new(0.0, 0.0, 7.0)), BooleanOp::Difference).unwrap();
+            let cut_part = part.boolean(&drill.translated(Vec3::new(0.0, 0.0, 7.0)), BooleanOp::Difference).unwrap();
+            for (kind, solid) in [("full", full), ("part", part), ("drilled", drilled), ("drilled part", cut_part)] {
+                let b = written_and_read_back(&solid, "S");
+                let issues = validate(&b);
+                assert!(issues.is_empty(), "{name} {kind}: {issues:#?}");
+                assert!(b.tori.major_radius.iter().zip(&b.tori.minor_radius).all(|(big, r)| big > r), "{name} {kind}");
+                let back = to_mini_brep(&b, 0).unwrap_or_else(|e| panic!("{name} {kind}: {e:?}"));
+                assert_eq!(back.counts(), solid.counts(), "{name} {kind}");
+                assert!((back.volume() - solid.volume()).abs() < 1e-9 * solid.volume(), "{name} {kind}: {} not {}", back.volume(), solid.volume());
+                assert!((back.surface_area() - solid.surface_area()).abs() < 1e-9 * solid.surface_area(), "{name} {kind}");
+                // Faces keep their surfaces, and their ranges at the least up
+                // to where u starts.
+                for (f, g) in solid.faces.iter().zip(&back.faces) {
+                    let (Surface::Torus { major_radius: r, .. }, Surface::Torus { major_radius: q, .. }) = (&f.surface, &g.surface) else { continue };
+                    assert!((r - q).abs() < 1e-7 * r.abs().max(1.0), "{name} {kind}: {r} became {q}");
+                }
+            }
+        }
+        // Barrels, and knobs whose rim is rounder than half their width.
+        assert!(needs_nurbs(&Brep::revolve_path(&shapes[1].1).faces[1].surface));
     }
 
     #[test]

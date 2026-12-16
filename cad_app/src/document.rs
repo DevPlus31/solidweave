@@ -6,6 +6,7 @@
 //! `n2 = Rectangle(x=n0.N, y=n1.N)  # @ 230,0`. The parser ignores comments,
 //! so the file stays plain, AI-readable text.
 
+use node_graph::text::lines_with_part;
 use node_graph::{Graph, NodeId, Solid};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -147,9 +148,11 @@ pub fn graph_text(graph: &Graph) -> String {
 /// The file contents: the graph's text with each node's position appended.
 pub fn save_text(graph: &Graph, positions: &Positions) -> String {
     let mut out = String::from("# Solidweave graph\n");
-    for line in graph_text(graph).lines() {
+    // Nodes inside a part's definition are not on the canvas, and have ids of
+    // their own.
+    for (part, line) in lines_with_part(&graph_text(graph)) {
         out.push_str(line);
-        let id = line.split('=').next().and_then(|n| n.trim().strip_prefix('n')?.parse().ok()).map(NodeId);
+        let id = part.is_none().then(|| line.split('=').next().and_then(|n| n.trim().strip_prefix('n')?.parse().ok()).map(NodeId)).flatten();
         if let Some([x, y]) = id.and_then(|id| positions.get(&id)) {
             let _ = write!(out, "  # @ {x:.0},{y:.0}");
         }
@@ -163,7 +166,7 @@ pub fn save_text(graph: &Graph, positions: &Positions) -> String {
 pub fn load_text(text: &str) -> Result<(Graph, Positions), String> {
     let graph = Graph::from_text(text)?;
     let mut positions = Positions::new();
-    for line in text.lines() {
+    for (_, line) in lines_with_part(text).filter(|l| l.0.is_none()) {
         let Some((def, note)) = line.split_once('#') else { continue };
         let Some(at) = note.trim().strip_prefix('@') else { continue };
         let id = def.split('=').next().and_then(|n| n.trim().strip_prefix('n')?.parse().ok()).map(NodeId);

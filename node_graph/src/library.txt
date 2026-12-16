@@ -1,0 +1,96 @@
+# The library's parts; see `standard.rs`. Screws stand on their head's
+# underside at z = 0, the shank going down, so that moving one to a surface
+# puts it in place. Holes open at z = 0 and go down, sticking out 1 above.
+
+part SocketScrew "Socket head cap screw (ISO 4762): the head's underside at z = 0, the shank `length` down from there, without its thread. size is M2 to M20."
+  n0 = Slider(name="size", value=3, range=2..20)
+  n1 = Slider(name="length", value=10, range=1..300)
+  n2 = MetricSize(size=n0.N)
+  n3 = Outline(path=[(0, -n1.N), (n0.N / 2, -n1.N), (n0.N / 2, 0), (n2.head_d / 2, 0), (n2.head_d / 2, n2.head_h, n0.N / 10), (0, n2.head_h)])
+  n4 = Revolve(profile=n3.P)
+  n5 = Polygon(radius=n2.key / 2 / cos(30), sides=6)
+  n6 = Extrude(profile=n5.P, height=n2.key_depth + 1)
+  n7 = MoveSolid(solid=n6.S, z=n2.head_h - n2.key_depth)
+  n8 = SolidDifference(A=n4.S, B=n7.S)
+end
+
+part HexScrew "Hexagon head screw (ISO 4017): the head's underside at z = 0, the shank `length` down from there, without its thread. size is M2 to M20."
+  n0 = Slider(name="size", value=6, range=2..20)
+  n1 = Slider(name="length", value=20, range=1..300)
+  n2 = MetricSize(size=n0.N)
+  n3 = Polygon(radius=n2.hex / 2 / cos(30), sides=6)
+  n4 = Extrude(profile=n3.P, height=n2.hex_head_h)
+  n5 = Circle(radius=n0.N / 2)
+  n6 = Extrude(profile=n5.C, height=n1.N + n2.hex_head_h / 2)
+  n7 = MoveSolid(solid=n6.S, z=-n1.N)
+  n8 = SolidUnion(A=n4.S, B=n7.S)
+end
+
+part HexNut "Hexagon nut (ISO 4032) standing on z = 0, with a plain hole of the thread's inner diameter. size is M2 to M20."
+  n0 = Slider(name="size", value=3, range=2..20)
+  n1 = MetricSize(size=n0.N)
+  n2 = Polygon(radius=n1.hex / 2 / cos(30), sides=6)
+  n3 = Circle(radius=n1.tap / 2)
+  n4 = Difference(outer=n2.P, holes=n3.C)
+  n5 = Extrude(profile=n4.P, height=n1.nut_h)
+end
+
+part Washer "Plain washer (ISO 7089) lying on z = 0. size is M2 to M20."
+  n0 = Slider(name="size", value=3, range=2..20)
+  n1 = MetricSize(size=n0.N)
+  n2 = Circle(radius=n1.washer_d / 2)
+  n3 = Circle(radius=n1.washer_id / 2)
+  n4 = Difference(outer=n2.C, holes=n3.C)
+  n5 = Extrude(profile=n4.P, height=n1.washer_h)
+end
+
+part Bearing "Deep groove ball bearing as one solid ring, standing on z = 0, for fitting parts round it. code is its number, such as 608 or 6002."
+  n0 = Slider(name="code", value=608, range=600..6299)
+  n1 = BearingSize(code=n0.N)
+  n2 = Outline(path=[(n1.bore / 2, 0, 0.3), (n1.outer / 2, 0, 0.3), (n1.outer / 2, n1.width, 0.3), (n1.bore / 2, n1.width, 0.3)])
+  n3 = Revolve(profile=n2.P)
+end
+
+part ClearanceHole "Cutter for a hole a screw passes through freely (ISO 273 medium): from z = 0 down by `depth`. Cut it away with SolidDifference or CutAll."
+  n0 = Slider(name="size", value=3, range=2..20)
+  n1 = Slider(name="depth", value=10, range=0.1..500)
+  n2 = MetricSize(size=n0.N)
+  n3 = Circle(radius=n2.clearance / 2)
+  n4 = Extrude(profile=n3.C, height=n1.N + 1)
+  n5 = MoveSolid(solid=n4.S, z=-n1.N)
+end
+
+part CounterboreHole "Cutter that sinks a socket head screw flush: a clearance hole from z = 0 down by `depth`, with a recess for the head at the top."
+  n0 = Slider(name="size", value=3, range=2..20)
+  n1 = Slider(name="depth", value=15, range=1..500)
+  n2 = MetricSize(size=n0.N)
+  n3 = Outline(path=[(0, -n1.N), (n2.clearance / 2, -n1.N), (n2.clearance / 2, -n2.head_h - 0.4), (n2.head_d / 2 + 0.3, -n2.head_h - 0.4), (n2.head_d / 2 + 0.3, 1), (0, 1)])
+  n4 = Revolve(profile=n3.P)
+end
+
+part TapHole "Cutter for a blind hole to tap a thread in: the drill for the size, from z = 0 down by `depth`, with the drill's 118 degree tip below that."
+  n0 = Slider(name="size", value=3, range=2..20)
+  n1 = Slider(name="depth", value=8, range=1..200)
+  n2 = MetricSize(size=n0.N)
+  n3 = Outline(path=[(0, -n1.N - n2.tap / 2 / tan(59)), (n2.tap / 2, -n1.N), (n2.tap / 2, 1), (0, 1)])
+  n4 = Revolve(profile=n3.P)
+end
+
+part NutPocket "Cutter for a hexagonal pocket that holds a nut: from z = 0 down by the nut's height, `gap` wider than the nut on each side."
+  n0 = Slider(name="size", value=3, range=2..20)
+  n1 = Slider(name="gap", value=0.15, range=0..1)
+  n2 = MetricSize(size=n0.N)
+  n3 = Polygon(radius=(n2.hex / 2 + n1.N) / cos(30), sides=6)
+  n4 = Extrude(profile=n3.P, height=n2.nut_h + 1)
+  n5 = MoveSolid(solid=n4.S, z=-n2.nut_h)
+end
+
+part ScrewBoss "Round post with a blind hole in its top, for a self-tapping screw or a heat-set insert (check the hole its maker asks for; 4.0 is usual for M3). Stands on z = 0, with a fillet of `foot` round its base: sink it slightly into what it stands on."
+  n0 = Slider(name="hole", value=4, range=0.5..20)
+  n1 = Slider(name="wall", value=2, range=0.5..10)
+  n2 = Slider(name="height", value=10, range=2..200)
+  n3 = Slider(name="depth", value=7, range=1..190)
+  n4 = Slider(name="foot", value=1, range=0.1..10)
+  n5 = Outline(path=[(0, 0), (n0.N / 2 + n1.N + n4.N, 0), arc(n0.N / 2 + n1.N + n4.N * (1 - sqrt(0.5)), n4.N * (1 - sqrt(0.5))), (n0.N / 2 + n1.N, n4.N), (n0.N / 2 + n1.N, n2.N), (n0.N / 2, n2.N), (n0.N / 2, n2.N - n3.N), (0, n2.N - n3.N)])
+  n6 = Revolve(profile=n5.P)
+end

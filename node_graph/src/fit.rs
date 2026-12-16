@@ -325,7 +325,6 @@ n9 = MoveSolid(name=\"lid\", solid=n7.S, z=n8.N)
         // As if the slider itself had been moved.
         let volume = |g: &Graph| g.solids_of(NodeId(6))[0].volume();
         let found = volume(&there);
-        drop(there);
         g.set_number(NodeId(0), 4.0).unwrap();
         g.evaluate();
         assert_eq!(found, volume(&g));

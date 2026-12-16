@@ -9,7 +9,11 @@
 //! same formula, so saved files, undo and revisions can compare text.
 
 use crate::graph::NodeId;
+use crate::path::Path;
+use crate::pick::{Picks, Route};
+use crate::value::Value;
 use std::fmt;
+use std::sync::Arc;
 
 /// Longest formula accepted. It also bounds how deeply one can nest, and so
 /// the recursion below.
@@ -84,9 +88,7 @@ impl Formula {
 
     /// The outputs it reads, each once.
     pub fn pins(&self) -> Vec<(NodeId, &str)> {
-        let mut out = Vec::new();
-        self.collect_pins(&mut out);
-        out
+        pins_of(std::iter::once(self))
     }
 
     fn collect_pins<'a>(&'a self, out: &mut Vec<(NodeId, &'a str)>) {
@@ -165,6 +167,82 @@ impl Formula {
             write!(f, ")")?;
         }
         Ok(())
+    }
+}
+
+fn pins_of<'a>(formulas: impl Iterator<Item = &'a Formula>) -> Vec<(NodeId, &'a str)> {
+    let mut out = Vec::new();
+    formulas.for_each(|f| f.collect_pins(&mut out));
+    out
+}
+
+/// What an input is set to when it is not simply wired.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Setting {
+    Number(Formula),
+    /// An outline's points, each number a formula.
+    Path(Path<Formula>),
+    Pick(Picks<Formula>),
+    Route(Route<Formula>),
+    /// A text in double quotes.
+    Text(String),
+}
+
+impl Setting {
+    /// The outputs it reads, each once.
+    pub fn pins(&self) -> Vec<(NodeId, &str)> {
+        match self {
+            Setting::Number(f) => f.pins(),
+            Setting::Path(p) => pins_of(p.numbers()),
+            Setting::Pick(p) => pins_of(p.numbers()),
+            Setting::Route(r) => pins_of(r.numbers()),
+            Setting::Text(_) => Vec::new(),
+        }
+    }
+
+    /// Its value, or what is wrong with it: "comes out as inf, …".
+    pub fn value(&self, pin: &dyn Fn(NodeId, &str) -> f64) -> Result<Value, String> {
+        let unusable = |v: f64| format!("comes out as {v}, not a usable number");
+        fn usable<'a>(written: impl Iterator<Item = &'a Formula>, values: impl Iterator<Item = &'a f64>) -> Result<(), String> {
+            match written.zip(values).find(|(_, v)| !v.is_finite()) {
+                Some((f, v)) => Err(format!("cannot be drawn: {f} comes out as {v}, not a usable number")),
+                None => Ok(()),
+            }
+        }
+        match self {
+            Setting::Number(f) => {
+                let v = f.value(pin);
+                if v.is_finite() { Ok(Value::Number(v)) } else { Err(unusable(v)) }
+            }
+            Setting::Path(p) => {
+                let path = p.map(|f| f.value(pin));
+                usable(p.numbers(), path.numbers())?;
+                Ok(Value::Path(Arc::new(path)))
+            }
+            Setting::Pick(p) => {
+                let picks = p.map(|f| f.value(pin));
+                usable(p.numbers(), picks.numbers())?;
+                Ok(Value::Pick(Arc::new(picks)))
+            }
+            Setting::Route(r) => {
+                let route = r.map(|f| f.value(pin));
+                usable(r.numbers(), route.numbers())?;
+                Ok(Value::Route(Arc::new(route)))
+            }
+            Setting::Text(t) => Ok(Value::Text(Arc::new(t.clone()))),
+        }
+    }
+}
+
+impl fmt::Display for Setting {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Setting::Number(n) => n.fmt(f),
+            Setting::Path(p) => p.fmt(f),
+            Setting::Pick(p) => p.fmt(f),
+            Setting::Route(r) => r.fmt(f),
+            Setting::Text(t) => write!(f, "\"{t}\""),
+        }
     }
 }
 

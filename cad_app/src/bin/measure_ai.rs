@@ -4,13 +4,17 @@
 //! measure_ai                          list the prompts; sends nothing
 //! measure_ai plate washer             run these two
 //! measure_ai --repeat 3 all           run every prompt three times
+//! measure_ai --claude-code plate      run it through Claude Code
 //! ```
 //!
-//! Running needs ANTHROPIC_API_KEY and is billed to its account. The model
+//! Running needs ANTHROPIC_API_KEY and is billed to its account, except with
+//! `--claude-code`: that measures Claude Code with the Solidweave tools, and
+//! comes off the subscription Claude Code is signed in with. The model
 //! is the editor's: SOLIDWEAVE_MODEL, or the default. Each run is added to
 //! a file in `out/` as it ends, with every message and the graph it made.
 
 use cad_app::ai::{self, DEFAULT_MODEL, KEY_VAR, MODEL_VAR};
+use cad_app::claude_code;
 use cad_app::measure::{post_patiently, run, summary};
 use cad_app::prompts::{CASES, Case};
 use std::fs::{self, File};
@@ -19,6 +23,10 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some(claude_code::SERVE) {
+        let served = cad_app::mcp::serve(std::io::stdin().lock(), std::io::stdout().lock());
+        return if served.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
     match measure() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -28,12 +36,14 @@ fn main() -> ExitCode {
     }
 }
 
-/// The cases and number of repeats asked for. No cases means: list them.
-fn arguments(mut args: impl Iterator<Item = String>) -> Result<(Vec<&'static Case>, usize), String> {
-    let (mut cases, mut repeat) = (Vec::new(), 1);
+/// The cases and number of repeats asked for, and whether to run them through
+/// Claude Code. No cases means: list them.
+fn arguments(mut args: impl Iterator<Item = String>) -> Result<(Vec<&'static Case>, usize, bool), String> {
+    let (mut cases, mut repeat, mut subscription) = (Vec::new(), 1, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "all" => cases.extend(CASES),
+            "--claude-code" => subscription = true,
             "--repeat" => {
                 let n = args.next().and_then(|n| n.parse().ok()).filter(|&n| n > 0);
                 repeat = n.ok_or("--repeat needs a number, such as --repeat 3")?;
@@ -44,19 +54,20 @@ fn arguments(mut args: impl Iterator<Item = String>) -> Result<(Vec<&'static Cas
             }
         }
     }
-    Ok((cases, repeat))
+    Ok((cases, repeat, subscription))
 }
 
 fn measure() -> Result<(), String> {
-    let (cases, repeat) = arguments(std::env::args().skip(1))?;
+    let (cases, repeat, subscription) = arguments(std::env::args().skip(1))?;
     if cases.is_empty() {
         for c in CASES {
             println!("{:<20} {}{}", c.name, if c.start.is_some() { "(changes a part) " } else { "" }, c.prompt);
         }
-        println!("\n{} prompts. Name some to run them, or 'all'. Runs are billed to the account of {KEY_VAR}.", CASES.len());
+        println!("\n{} prompts. Name some to run them, or 'all'. Runs are billed to the account of {KEY_VAR}; with --claude-code they come off Claude Code's subscription.", CASES.len());
         return Ok(());
     }
-    let key = std::env::var(KEY_VAR).map_err(|_| format!("set {KEY_VAR} to run prompts; nothing was sent"))?;
+    let key = std::env::var(KEY_VAR).or_else(|_| if subscription { Ok(String::new()) } else { Err(format!("set {KEY_VAR} to run prompts, or use --claude-code; nothing was sent")) })?;
+    let program = std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
     let model = std::env::var(MODEL_VAR).unwrap_or_else(|_| DEFAULT_MODEL.into());
 
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -69,10 +80,20 @@ fn measure() -> Result<(), String> {
     let mut silent = 0;
     'all: for _ in 0..repeat {
         for case in &cases {
-            let mut post = |body: &_| post_patiently(&mut |b| ai::send(&key, b), &mut std::thread::sleep, body);
-            let r = run(case, &model, &mut post);
+            let r = if subscription {
+                // Away from the repository, which holds the answers.
+                let folder = std::env::temp_dir().join(format!("solidweave-measure-{stamp}-{}", runs.len()));
+                fs::create_dir_all(&folder).map_err(|e| format!("could not make {}: {e}", folder.display()))?;
+                let r = claude_code::run(case, &model, &program, &folder);
+                let _ = fs::remove_dir_all(&folder);
+                r
+            } else {
+                let mut post = |body: &_| post_patiently(&mut |b| ai::send(&key, b), &mut std::thread::sleep, body);
+                run(case, &model, &mut post)
+            };
             let mut line = r.to_json();
             line["model"] = model.as_str().into();
+            line["claude_code"] = subscription.into();
             writeln!(file, "{line}").map_err(could_not)?;
             let mark = match (r.counts(), r.right()) {
                 (false, _) => "  -  ",
@@ -95,7 +116,8 @@ fn measure() -> Result<(), String> {
             }
         }
     }
-    println!("\n{}\n\nEvery message: {path}", summary(&runs, &model));
+    let note = if subscription { "Claude Code with the Solidweave tools, off its subscription: the price below is only a measure of size.\n" } else { "" };
+    println!("\n{note}{}\n\nEvery message: {path}", summary(&runs, &model));
     Ok(())
 }
 
@@ -107,7 +129,8 @@ mod tests {
     fn arguments_choose_cases() {
         let parse = |s: &str| arguments(s.split_whitespace().map(String::from));
         assert!(parse("").unwrap().0.is_empty());
-        let (cases, repeat) = parse("--repeat 3 washer plate").unwrap();
+        let (cases, repeat, subscription) = parse("--repeat 3 washer plate").unwrap();
+        assert!(!subscription && parse("--claude-code plate").unwrap().2);
         assert_eq!((cases.iter().map(|c| c.name).collect::<Vec<_>>(), repeat), (vec!["washer", "plate"], 3));
         assert_eq!(parse("all").unwrap().0.len(), CASES.len());
         for (bad, expected) in [("sprocket", "no prompt 'sprocket'"), ("--repeat all", "--repeat needs"), ("--repeat 0 all", "--repeat needs")] {

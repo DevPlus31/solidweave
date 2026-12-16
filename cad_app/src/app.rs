@@ -14,8 +14,12 @@
 //! Undo works on snapshots of the graph's text. While the pointer is held
 //! (dragging a slider, say) the graph may change every frame; that whole
 //! gesture records one undo step.
+//!
+//! Nothing here evaluates the graph: that, the preview's triangles and the
+//! assistant's tools run on other threads (`background`).
 
 use crate::ai::{self, Assistant, Entry, Next};
+use crate::background::{News, Preview, QUICK, Request, spawn};
 use crate::document::{EXAMPLES, EXTENSION, History, Positions, PreviewChoices, Snapshot, graph_text, load_text, read_file, result_solids, save_text, stl, usda, usdc, write_file};
 use crate::editor::{GraphViewer, MIN_ZOOM, Typing, canvas_positions, snarl_from_graph};
 use crate::viewport::{self, Camera, Scene};
@@ -25,8 +29,8 @@ use egui_snarl::ui::{SnarlStyle, get_selected_nodes};
 use node_graph::{Graph, NodeId};
 use serde_json::Value;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::time::{Duration, SystemTime};
 
 /// Something the user asked for from a menu or a shortcut, carried out
 /// after the frame's UI so it never changes the graph mid-draw.
@@ -46,6 +50,22 @@ enum Action {
     FitView,
     Arrange,
     ToggleAssistant,
+}
+
+/// What the assistant has to deal with next.
+#[derive(Clone)]
+enum Step {
+    Prompt(String),
+    /// The API's reply, or why there is none.
+    Reply(Result<Value, String>),
+}
+
+/// What the assistant's turn is waiting for.
+enum Pending {
+    Reply(Receiver<Result<Value, String>>),
+    /// A step at work on copies of the graph and the conversation. `base` is
+    /// the graph's text as the copy was made.
+    Tools { step: Step, base: String, done: Receiver<(Graph, Assistant, Next)> },
 }
 
 pub struct CadApp {
@@ -71,10 +91,12 @@ pub struct CadApp {
     selected: Vec<NodeId>,
     /// Nodes shown or hidden in the 3D preview by choice.
     preview: PreviewChoices,
-    /// How long the last recompute took, and when the pointer last moved
-    /// with one due.
-    recompute_time: Duration,
-    moved_at: Instant,
+    /// Computes the part and `scene` in the background.
+    computing: Preview,
+    /// Frame the part once there is a scene of it.
+    fit_camera: bool,
+    /// An export that waits for the part to be computed.
+    waiting: Option<Action>,
     /// The node being renamed on the canvas, if any.
     typing: Option<Typing>,
     /// Bring the whole graph into view on the next frame.
@@ -93,8 +115,7 @@ pub struct CadApp {
     api_key: Option<String>,
     /// What the user is typing to the assistant.
     prompt: String,
-    /// The reply the assistant is waiting for.
-    pending: Option<Receiver<Result<Value, String>>>,
+    pending: Option<Pending>,
     /// The document before the assistant's current turn, until its first
     /// edit records it as one undo step.
     before_ai: Option<Snapshot>,
@@ -122,8 +143,9 @@ impl CadApp {
             autosave: true,
             selected: Vec::new(),
             preview: PreviewChoices::new(),
-            recompute_time: Duration::ZERO,
-            moved_at: Instant::now(),
+            computing: Preview::default(),
+            fit_camera: true,
+            waiting: None,
             typing: None,
             fit_canvas: true,
             gesture_open: false,
@@ -137,9 +159,6 @@ impl CadApp {
             pending: None,
             before_ai: None,
         };
-        app.graph.evaluate();
-        app.refresh_scene();
-        app.camera.fit(&app.scene);
         if let Some(path) = file {
             let opened = read_file(&path).and_then(|text| Ok((load_text(text.as_deref().unwrap_or(""))?, text)));
             match opened {
@@ -155,9 +174,7 @@ impl CadApp {
 
     /// Replaces the document: a new graph, layout and file, no history.
     fn load(&mut self, graph: Graph, positions: Positions, path: Option<PathBuf>) {
-        self.canvas = snarl_from_graph(&graph, &positions);
-        self.graph = graph;
-        self.graph.evaluate();
+        self.replace_graph(graph, &positions);
         self.path = path;
         self.file_stamp = self.path.as_deref().and_then(modified_time);
         self.file_text = None;
@@ -168,8 +185,16 @@ impl CadApp {
         self.typing = None;
         self.fit_canvas = true;
         self.error = None;
-        self.refresh_scene();
-        self.camera.fit(&self.scene);
+        self.waiting = None;
+        self.fit_camera = true;
+    }
+
+    /// Puts another graph in place of this one. The preview stays as it is
+    /// until the new graph has been computed.
+    fn replace_graph(&mut self, graph: Graph, positions: &Positions) {
+        self.canvas = snarl_from_graph(&graph, positions);
+        self.graph = graph;
+        self.computing.forget();
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -180,38 +205,34 @@ impl CadApp {
     fn restore(&mut self, s: Snapshot) {
         match Graph::from_text(&s.text) {
             Ok(graph) => {
-                self.canvas = snarl_from_graph(&graph, &s.positions);
-                self.graph = graph;
-                self.graph.evaluate();
+                self.replace_graph(graph, &s.positions);
                 self.modified = true;
                 self.selected.clear();
-                self.refresh_scene();
             }
             Err(e) => self.notice = Some(format!("could not restore: {e}")),
         }
     }
 
-    /// Recomputes what the last edits changed; true if anything was. A part
-    /// that takes long would make a slider stutter, so while one is dragged
-    /// that waits until the pointer rests.
-    fn recompute(&mut self, ctx: &egui::Context) -> bool {
-        const SLOW: Duration = Duration::from_millis(40);
-        const REST: Duration = Duration::from_millis(80);
-        if !self.graph.is_stale() {
-            return false;
+    /// Has the part computed and the preview redrawn in the background if an
+    /// edit or selection changed them, and takes over what is finished. While
+    /// the pointer is held, as on a slider, work on an earlier position goes
+    /// on, so that the preview follows as fast as it can.
+    fn recompute(&mut self, ctx: &egui::Context) {
+        let wanted = Request { edit: self.graph.stamp(), selected: self.selected.clone(), choices: self.preview.clone() };
+        let released = !ctx.input(|i| i.pointer.any_down());
+        match self.computing.update(&mut self.graph, &wanted, released, ctx) {
+            News::Nothing => {}
+            News::Scene(scene) => {
+                self.scene = scene;
+                if std::mem::take(&mut self.fit_camera) {
+                    self.camera.fit(&self.scene);
+                }
+            }
+            News::Failed => {
+                self.waiting = None;
+                self.error = Some("Computing this part failed, which is a bug in Solidweave. Undo or change the last edit.".into());
+            }
         }
-        let (dragging, moved) = ctx.input(|i| (i.pointer.any_down(), i.pointer.delta() != egui::Vec2::ZERO));
-        if moved {
-            self.moved_at = Instant::now();
-        }
-        if dragging && self.recompute_time > SLOW && self.moved_at.elapsed() < REST {
-            ctx.request_repaint_after(REST);
-            return false;
-        }
-        let start = Instant::now();
-        self.graph.evaluate();
-        self.recompute_time = start.elapsed();
-        true
     }
 
     /// Lays the whole canvas out afresh, dropping the nodes' saved places.
@@ -224,10 +245,6 @@ impl CadApp {
             self.history.record(before);
             self.modified = true;
         }
-    }
-
-    fn refresh_scene(&mut self) {
-        self.scene = Scene::from_graph(&self.graph, &self.selected, &self.preview);
     }
 
     /// True if there is nothing unsaved, or the user agrees to lose it.
@@ -308,11 +325,8 @@ impl CadApp {
                 self.history.record(before);
                 // A part an AI has just started is off the screen otherwise.
                 self.fit_canvas |= self.graph.node_ids().is_empty();
-                self.canvas = snarl_from_graph(&graph, &positions);
-                self.graph = graph;
-                self.graph.evaluate();
+                self.replace_graph(graph, &positions);
                 self.selected.clear();
-                self.refresh_scene();
                 self.notice = Some(format!("reloaded {}: it changed on disk", path.display()));
             }
             // Caught mid-write, perhaps: try again next time.
@@ -325,50 +339,92 @@ impl CadApp {
     fn ask_ai(&mut self, ctx: &egui::Context) {
         let prompt = std::mem::take(&mut self.prompt);
         self.before_ai = Some(self.snapshot());
-        let next = self.assistant.start(prompt.trim(), &mut self.graph);
-        self.ai_step(next, ctx);
+        self.ai_work(Step::Prompt(prompt.trim().to_string()), ctx);
+    }
+
+    /// Lets the assistant take a step in the background: its tools evaluate,
+    /// check and draw the part.
+    fn ai_work(&mut self, step: Step, ctx: &egui::Context) {
+        let (mut graph, mut assistant, work) = (self.graph.clone(), self.assistant.clone(), step.clone());
+        let done = spawn(ctx, move || {
+            let next = match work {
+                Step::Prompt(prompt) => assistant.start(&prompt, &mut graph),
+                Step::Reply(Ok(reply)) => assistant.receive(&mut graph, &reply),
+                Step::Reply(Err(e)) => {
+                    assistant.failed(e);
+                    Next::Done
+                }
+            };
+            (graph, assistant, next)
+        });
+        self.pending = Some(Pending::Tools { step, base: graph_text(&self.graph), done });
     }
 
     /// Sends the next request on a background thread, or finishes the turn.
-    fn ai_step(&mut self, next: Next, ctx: &egui::Context) {
+    fn ai_request(&mut self, next: Next, ctx: &egui::Context) {
         let (Next::Send(body), Some(key)) = (next, self.api_key.clone()) else {
             self.pending = None;
             self.before_ai = None;
             return;
         };
-        let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(ai::send(&key, &body));
-            ctx.request_repaint();
-        });
-        self.pending = Some(rx);
+        self.pending = Some(Pending::Reply(spawn(ctx, move || ai::send(&key, &body))));
     }
 
-    /// Applies a reply that has arrived. The assistant's edits go through
-    /// the same command API as the canvas; its whole turn is one undo step.
+    /// Ends the assistant's turn early.
+    fn stop_ai(&mut self, why: &str) {
+        self.pending = None;
+        self.before_ai = None;
+        self.assistant.failed(why.into());
+    }
+
+    /// Carries the assistant's turn on when what it waited for has arrived.
     fn poll_ai(&mut self, ctx: &egui::Context) {
-        let Some(reply) = self.pending.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
-        let before = graph_text(&self.graph);
-        let next = match reply {
-            Ok(v) => self.assistant.receive(&mut self.graph, &v),
-            Err(e) => {
-                self.assistant.failed(e);
-                Next::Done
+        const BUG: &str = "this step failed, which is a bug in Solidweave";
+        let mut patience = Duration::ZERO;
+        if let Some(Pending::Reply(reply)) = &self.pending {
+            match reply.try_recv() {
+                Ok(reply) => {
+                    self.ai_work(Step::Reply(reply), ctx);
+                    patience = QUICK;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.stop_ai(BUG),
             }
-        };
-        if graph_text(&self.graph) != before {
-            if let Some(b) = self.before_ai.take() {
-                self.history.record(b);
-            }
-            let placed = canvas_positions(&self.canvas);
-            self.fit_canvas |= placed.is_empty();
-            self.canvas = snarl_from_graph(&self.graph, &placed);
-            self.graph.evaluate();
-            self.modified = true;
-            self.refresh_scene();
         }
-        self.ai_step(next, ctx);
+        // The user may be changing the graph: their edit comes first.
+        if self.gesture_open {
+            return;
+        }
+        if let Some(Pending::Tools { step, base, done }) = &self.pending {
+            match done.recv_timeout(patience) {
+                // It worked on a graph the user has changed since: once more,
+                // on theirs.
+                Ok(_) if *base != graph_text(&self.graph) => self.ai_work(step.clone(), ctx),
+                Ok((graph, assistant, next)) => {
+                    self.assistant = assistant;
+                    self.take_ai_edits(graph);
+                    self.ai_request(next, ctx);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => self.stop_ai(BUG),
+            }
+        }
+    }
+
+    /// Takes over the graph as the assistant left it. Its edits went through
+    /// the same command API as the canvas; its whole turn is one undo step.
+    fn take_ai_edits(&mut self, graph: Graph) {
+        if graph_text(&graph) == graph_text(&self.graph) {
+            self.graph.adopt(graph);
+            return;
+        }
+        if let Some(b) = self.before_ai.take() {
+            self.history.record(b);
+        }
+        let placed = canvas_positions(&self.canvas);
+        self.fit_canvas |= placed.is_empty();
+        self.replace_graph(graph, &placed);
+        self.modified = true;
     }
 
     /// Draws the preview on the GPU; call after [`viewport::init_gpu`].
@@ -391,9 +447,7 @@ impl CadApp {
             if busy {
                 ui.spinner();
                 if ui.button("Stop").clicked() {
-                    self.pending = None;
-                    self.before_ai = None;
-                    self.assistant.failed("stopped".into());
+                    self.stop_ai("stopped");
                 }
             }
         });
@@ -434,6 +488,13 @@ impl CadApp {
             Action::Save | Action::SaveAs => {
                 let Some(path) = graph_files().set_file_name(format!("part.{EXTENSION}")).save_file() else { return };
                 self.save_to(path, "saved");
+            }
+            Action::ExportUsda | Action::ExportUsdc | Action::ExportStl if self.computing.failed_on(self.graph.stamp()) => {
+                self.notice = Some("cannot export: computing this part failed".into());
+            }
+            Action::ExportUsda | Action::ExportUsdc | Action::ExportStl if self.graph.is_stale() => {
+                self.waiting = Some(action);
+                self.notice = Some("will export when the part is computed".into());
             }
             Action::ExportUsda | Action::ExportUsdc | Action::ExportStl => {
                 let solids: Vec<_> = result_solids(&self.graph).into_iter().map(|(_, s)| s).collect();
@@ -537,10 +598,17 @@ impl CadApp {
 
 impl eframe::App for CadApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.show(ui);
+    }
+}
+
+impl CadApp {
+    /// One frame.
+    fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.poll_ai(&ctx);
         self.watch_file(&ctx);
-        let mut scene_dirty = self.recompute(&ctx);
+        self.recompute(&ctx);
         let mut action = self.shortcuts(&ctx);
 
         egui::Panel::top("menu").show(ui, |ui| action = self.menu_bar(ui).or(action));
@@ -552,6 +620,10 @@ impl eframe::App for CadApp {
                 ui.label(format!("kernel: {}", self.graph.kernel().name()));
                 ui.separator();
                 ui.label(format!("{} nodes, {} wires", self.graph.node_ids().len(), self.graph.wires().len()));
+                if self.computing.is_busy() {
+                    ui.separator();
+                    ui.label("computing…");
+                }
                 if let Some(e) = &self.error {
                     ui.separator();
                     ui.colored_label(egui::Color32::from_rgb(255, 120, 110), e);
@@ -571,11 +643,9 @@ impl eframe::App for CadApp {
         egui::Panel::left("canvas").resizable(true).default_size(700.0).show(ui, |ui| {
             ui.label("Right-click empty space to add a node, a node to remove it. Drag between pins to wire. Click a node to highlight its solids.");
             let before = self.snapshot();
-            let preview = self.preview.clone();
             let fit = std::mem::take(&mut self.fit_canvas).then(|| ui.available_rect_before_wrap());
             let mut viewer = GraphViewer { graph: &mut self.graph, message: &mut self.error, preview: &mut self.preview, typing: &mut self.typing, fit };
             self.canvas.show(&mut viewer, &SnarlStyle { min_scale: Some(MIN_ZOOM), ..SnarlStyle::new() }, "graph", ui);
-            scene_dirty |= self.preview != preview;
             // An edit changed the graph: one undo step per pointer gesture.
             if graph_text(&self.graph) != before.text {
                 if !self.gesture_open {
@@ -583,35 +653,31 @@ impl eframe::App for CadApp {
                     self.gesture_open = true;
                 }
                 self.modified = true;
-                scene_dirty = true;
             }
             if !ui.input(|i| i.pointer.any_down()) {
                 self.gesture_open = false;
             }
-            let selected: Vec<NodeId> = get_selected_nodes(ui.make_persistent_id("graph"), ui.ctx())
+            self.selected = get_selected_nodes(ui.make_persistent_id("graph"), ui.ctx())
                 .into_iter()
                 .filter_map(|n| self.canvas.get_node(n).copied())
                 .collect();
-            if selected != self.selected {
-                self.selected = selected;
-                scene_dirty = true;
-            }
         });
 
         if self.show_assistant {
             egui::Panel::right("ai").resizable(true).default_size(340.0).show(ui, |ui| self.ai_panel(ui));
         }
 
-        // Apply this frame's edits before drawing the preview.
-        scene_dirty |= self.recompute(&ctx);
-        // While a recompute waits, the scene would come out as it was.
-        if scene_dirty && !self.graph.is_stale() {
-            self.refresh_scene();
-        }
+        // Start on this frame's edits; if that is quick, the preview has them.
+        self.recompute(&ctx);
         egui::CentralPanel::default().show(ui, |ui| viewport::show(ui, &mut self.camera, &self.scene, self.gpu));
 
         if let Some(a) = action {
             self.run(a);
+        }
+        if !self.graph.is_stale()
+            && let Some(export) = self.waiting.take()
+        {
+            self.run(export);
         }
         self.autosave();
         // The window's close button: ask before losing unsaved changes.
@@ -637,6 +703,10 @@ fn modified_time(path: &std::path::Path) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use node_graph::{Kernel, MiniBrep, Solid};
+    use std::sync::mpsc::{Sender, channel};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     const BALL: &str = "n0 = Slider(value=2, range=0..5)\nn1 = Sphere(x=0, y=0, z=0, radius=n0.N)\n";
 
@@ -662,14 +732,16 @@ mod tests {
     #[test]
     fn nodes_can_be_shown_or_hidden_in_the_preview() {
         let mut app = CadApp::new(None); // the machined block: n21 is the result, n12 the cutter
+        settle(&mut app);
         let whole = app.scene.triangles.len();
         app.preview.insert(NodeId(12), true);
-        app.refresh_scene();
+        settle(&mut app);
         assert_eq!(app.scene.triangles.len(), whole + 12, "the cutter's box is drawn too");
         app.preview.insert(NodeId(21), false);
-        app.refresh_scene();
+        settle(&mut app);
         assert_eq!(app.scene.triangles.len(), 12);
         app.run(Action::Example(0));
+        settle(&mut app);
         assert_eq!(app.scene.triangles.len(), whole, "a new document starts with the defaults");
     }
 
@@ -692,36 +764,170 @@ mod tests {
         assert!(steps && !app.modified);
     }
 
-    /// One frame's worth of `recompute`, with the pointer doing `events`.
-    fn frame(app: &mut CadApp, ctx: &egui::Context, events: Vec<egui::Event>) -> bool {
-        let mut done = false;
-        let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| done = app.recompute(&ui.ctx().clone()));
-        out.textures_delta.clear();
-        done
+    /// Lets background work finish.
+    fn settle(app: &mut CadApp) {
+        let ctx = egui::Context::default();
+        app.recompute(&ctx);
+        while app.computing.is_busy() || app.pending.is_some() {
+            std::thread::sleep(Duration::from_millis(1));
+            app.poll_ai(&ctx);
+            app.recompute(&ctx);
+        }
+    }
+
+    /// mini_brep's spheres, but each waits until the test lets it through. A
+    /// sphere of radius 5 panics.
+    struct Gate(Mutex<Receiver<()>>);
+    impl Kernel for Gate {
+        fn name(&self) -> &'static str {
+            "gate"
+        }
+        fn extrude(&self, _: &mini_brep::Profile, _: f64) -> Result<Arc<dyn Solid>, String> {
+            Err("only spheres".into())
+        }
+        fn sphere(&self, center: mini_brep::Vec3, radius: f64) -> Result<Arc<dyn Solid>, String> {
+            let _ = self.0.lock().unwrap().recv();
+            assert!(radius != 5.0, "a kernel bug");
+            MiniBrep.sphere(center, radius)
+        }
+    }
+
+    /// `ball`, computed, and from now on as slow as the test wants.
+    fn slow_ball(name: &str) -> (CadApp, PathBuf, Sender<()>) {
+        let (mut app, path) = ball(name);
+        let (open, gate) = channel();
+        app.graph.set_kernel(Gate(Mutex::new(gate)));
+        open.send(()).unwrap();
+        settle(&mut app);
+        (app, path, open)
+    }
+
+    /// The radius of the ball on screen.
+    fn shown_radius(app: &CadApp) -> f64 {
+        app.scene.triangles.iter().flatten().map(|p| p.z).fold(0.0, f64::max).round()
+    }
+
+    /// Runs frames with the pointer held or not until `done`.
+    fn frames(app: &mut CadApp, held: bool, done: impl Fn(&CadApp) -> bool) {
+        let ctx = egui::Context::default();
+        let pos = egui::pos2(10.0, 10.0);
+        let button = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: held, modifiers: Default::default() };
+        let mut events = vec![egui::Event::PointerMoved(pos), button];
+        let start = Instant::now();
+        while !done(app) {
+            assert!(start.elapsed() < Duration::from_secs(20), "nothing came");
+            let input = egui::RawInput { events: std::mem::take(&mut events), ..Default::default() };
+            ctx.run_ui(input, |ui| app.recompute(&ui.ctx().clone())).textures_delta.clear();
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
-    fn a_slow_part_waits_for_the_pointer_to_rest() {
-        let (mut app, _) = ball("slow-drag");
-        let ctx = egui::Context::default();
-        let moved = |x: f32| egui::Event::PointerMoved(egui::pos2(x, 10.0));
-        let button = |pressed| egui::Event::PointerButton { pos: egui::pos2(10.0, 10.0), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        assert!(!frame(&mut app, &ctx, vec![moved(5.0), moved(10.0), button(true)]), "nothing to do yet");
-        // A quick part follows the pointer.
+    fn the_window_goes_on_while_a_slow_part_is_computed() {
+        let (mut app, path, open) = slow_ball("slow");
+        assert_eq!(shown_radius(&app), 2.0);
         set(&mut app, 3.0);
-        assert!(frame(&mut app, &ctx, vec![moved(20.0)]));
-        // A slow one waits, and catches up at rest or on release.
-        app.recompute_time = Duration::from_millis(300);
-        set(&mut app, 4.0);
-        assert!(!frame(&mut app, &ctx, vec![moved(30.0)]));
-        assert!(app.graph.is_stale());
-        app.moved_at = Instant::now() - Duration::from_secs(1);
-        assert!(frame(&mut app, &ctx, vec![]));
-        app.recompute_time = Duration::from_millis(300);
-        set(&mut app, 5.0);
-        assert!(!frame(&mut app, &ctx, vec![moved(40.0)]));
-        assert!(frame(&mut app, &ctx, vec![button(false)]));
+        let ctx = egui::Context::default();
+        app.recompute(&ctx); // returns, though the sphere is not through
+        assert!(app.computing.is_busy() && app.graph.is_stale());
+        assert_eq!(shown_radius(&app), 2.0, "the old part until the new one is there");
+        // Edits are saved meanwhile, and an export waits.
+        app.autosave();
+        assert!(read(&path).contains("value=3,"));
+        app.run(Action::ExportStl);
+        assert!(app.waiting.is_some());
+        open.send(()).unwrap();
+        settle(&mut app);
+        assert_eq!(shown_radius(&app), 3.0);
         assert!(!app.graph.is_stale());
+    }
+
+    #[test]
+    fn a_drag_shows_positions_on_the_way_and_ends_at_the_last() {
+        let (mut app, _, open) = slow_ball("drag");
+        set(&mut app, 3.0);
+        frames(&mut app, true, |a| a.computing.is_busy());
+        set(&mut app, 4.0);
+        open.send(()).unwrap();
+        frames(&mut app, true, |a| shown_radius(a) == 3.0);
+        assert!(app.graph.is_stale(), "the ball of 3 is shown, but not taken for the one of 4");
+        open.send(()).unwrap();
+        frames(&mut app, false, |a| !a.computing.is_busy());
+        assert_eq!(shown_radius(&app), 4.0);
+    }
+
+    #[test]
+    fn work_on_a_document_that_was_closed_is_not_shown() {
+        let (mut app, _, open) = slow_ball("closed");
+        set(&mut app, 3.0);
+        app.recompute(&egui::Context::default());
+        app.run(Action::ExportStl);
+        app.modified = false;
+        app.run(Action::New);
+        assert!(app.waiting.is_none());
+        open.send(()).unwrap();
+        settle(&mut app);
+        assert!(app.scene.triangles.is_empty());
+    }
+
+    #[test]
+    fn a_kernel_panic_is_reported_once_and_an_edit_recovers() {
+        let (mut app, _, open) = slow_ball("panic");
+        set(&mut app, 5.0);
+        open.send(()).unwrap();
+        settle(&mut app);
+        assert!(app.error.as_ref().unwrap().contains("bug"));
+        assert_eq!(shown_radius(&app), 2.0);
+        app.recompute(&egui::Context::default());
+        assert!(!app.computing.is_busy(), "not tried over and over");
+        app.run(Action::ExportStl);
+        assert!(app.waiting.is_none(), "an export would wait for ever");
+        assert!(app.notice.as_ref().unwrap().contains("cannot export"));
+        set(&mut app, 4.0);
+        open.send(()).unwrap();
+        settle(&mut app);
+        assert_eq!(shown_radius(&app), 4.0);
+    }
+
+    /// A reply in which the model sets the slider's range.
+    fn range_reply() -> Step {
+        Step::Reply(Ok(serde_json::json!({ "stop_reason": "tool_use", "content": [
+            { "type": "tool_use", "id": "t1", "name": "set_slider", "input": { "node": "n0", "value": 3, "min": 0, "max": 9 } }
+        ] })))
+    }
+
+    #[test]
+    fn the_assistants_tools_do_not_stop_the_window() {
+        let (mut app, _, open) = slow_ball("ai");
+        app.api_key = None; // so no request follows
+        app.before_ai = Some(app.snapshot());
+        let ctx = egui::Context::default();
+        app.ai_work(range_reply(), &ctx);
+        app.poll_ai(&ctx);
+        assert!(app.pending.is_some() && graph_text(&app.graph).contains("value=2"));
+        open.send(()).unwrap();
+        settle(&mut app);
+        assert!(graph_text(&app.graph).contains("value=3, range=0..9"), "{}", graph_text(&app.graph));
+        assert_eq!(shown_radius(&app), 3.0);
+        assert!(app.modified);
+        app.run(Action::Undo);
+        assert!(graph_text(&app.graph).contains("value=2, range=0..5"));
+        assert!(!app.history.can_undo(), "one step for the whole turn");
+    }
+
+    #[test]
+    fn an_edit_made_while_the_assistant_works_is_kept() {
+        let (mut app, _, open) = slow_ball("ai-edit");
+        app.api_key = None;
+        let ctx = egui::Context::default();
+        app.ai_work(range_reply(), &ctx);
+        app.graph.set_label(NodeId(1), "the ball").unwrap();
+        drop(open); // nothing is slow any more
+        settle(&mut app);
+        let text = graph_text(&app.graph);
+        assert!(text.contains("range=0..9") && text.contains("the ball"), "{text}");
+        let edits = app.assistant.log.iter().filter(|e| matches!(e, Entry::Edit(_))).count();
+        assert_eq!(edits, 1, "the first attempt left no trace");
     }
 
     #[test]

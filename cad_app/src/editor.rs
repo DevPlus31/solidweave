@@ -9,7 +9,7 @@ use egui::{Color32, Pos2, Rect, Ui, Vec2};
 use egui_snarl::ui::{PinInfo, SnarlPin, SnarlViewer};
 use egui_snarl::{InPin, InPinId, OutPin, OutPinId, Snarl};
 use crate::document::{Positions, PreviewChoices, previewed};
-use node_graph::{Graph, Kind, NODE_NAMES, NodeId, create};
+use node_graph::{Graph, Kind, NODE_NAMES, NodeId, library_parts};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Wire and pin colour per data kind, so mismatches are visible at a glance.
@@ -17,6 +17,9 @@ pub fn kind_color(kind: Kind) -> Color32 {
     match kind {
         Kind::Number => Color32::from_rgb(120, 170, 255),
         Kind::Point => Color32::from_rgb(210, 210, 120),
+        Kind::Path => Color32::from_rgb(170, 220, 110),
+        Kind::Pick => Color32::from_rgb(230, 130, 150),
+        Kind::Route => Color32::from_rgb(130, 210, 210),
         Kind::Profile => Color32::from_rgb(110, 210, 140),
         Kind::Solid => Color32::from_rgb(240, 160, 80),
         Kind::Text => Color32::from_rgb(190, 150, 230),
@@ -40,6 +43,14 @@ pub fn depths(graph: &Graph) -> HashMap<NodeId, usize> {
     depth
 }
 
+/// An input's formula as the canvas shows it. An outline's points can fill a
+/// paragraph, which the menu's "Set path…" shows whole.
+fn short_formula(graph: &Graph, id: NodeId, input: usize) -> Option<String> {
+    const MOST: usize = 40;
+    let formula = graph.formula(id, input)?;
+    Some(if formula.chars().count() > MOST { formula.chars().take(MOST).chain(['…']).collect() } else { formula })
+}
+
 /// Roughly how much room a node takes on the canvas. Only egui knows the real
 /// size, once it has drawn the node, so err on the large side.
 fn node_size(graph: &Graph, id: NodeId) -> Vec2 {
@@ -49,7 +60,7 @@ fn node_size(graph: &Graph, id: NodeId) -> Vec2 {
     let slider = if ty.number_setting().is_some() { 30.0 } else { 0.0 };
     let title = node_title(graph, id).chars().count() as f32 * CHAR + 50.0;
     // A formula is written out beside its input.
-    let formula = |p: usize| graph.formula(id, p).map_or(0, |f| f.chars().count());
+    let formula = |p: usize| short_formula(graph, id, p).map_or(0, |f| f.chars().count());
     let formulas = (0..ty.inputs().len()).map(formula).max().unwrap_or(0) as f32 * CHAR + 130.0;
     Vec2::new(title.max(formulas).max(210.0), 45.0 + 24.0 * rows + slider)
 }
@@ -251,7 +262,7 @@ impl SnarlViewer<NodeId> for GraphViewer<'_> {
         let port = self.graph.node_type(id).and_then(|t| t.inputs().get(pin.id.input).cloned());
         let Some(port) = port else { return PinInfo::circle() };
         // An input shows its formula, or if unwired the default it falls back to.
-        match (self.graph.formula(id, pin.id.input), &port.default, pin.remotes.is_empty()) {
+        match (short_formula(self.graph, id, pin.id.input), &port.default, pin.remotes.is_empty()) {
             (Some(formula), ..) => ui.label(format!("{} = {formula}", port.name)),
             (None, Some(d), true) => ui.label(format!("{} = {d}", port.name)),
             _ => ui.label(port.name),
@@ -281,7 +292,8 @@ impl SnarlViewer<NodeId> for GraphViewer<'_> {
         let id = snarl[node];
         if let Some(typing) = self.typing.as_mut().filter(|t| t.node == id) {
             let hint = if typing.input.is_some() { "90 or n0.N / 2 - 5" } else { "name" };
-            let field = ui.add(egui::TextEdit::singleline(&mut typing.text).hint_text(hint).desired_width(160.0));
+            let width = if typing.text.starts_with('[') { 480.0 } else { 160.0 };
+            let field = ui.add(egui::TextEdit::singleline(&mut typing.text).hint_text(hint).desired_width(width));
             // Enter or a click elsewhere keeps the text, Escape drops it.
             if field.lost_focus() {
                 if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -351,15 +363,21 @@ impl SnarlViewer<NodeId> for GraphViewer<'_> {
 
     fn show_graph_menu(&mut self, pos: Pos2, ui: &mut Ui, snarl: &mut Snarl<NodeId>) {
         ui.label("Add node");
-        for name in NODE_NAMES {
+        let own: Vec<String> = self.graph.parts().iter().map(|p| p.name().to_string()).collect();
+        let mut add = |ui: &mut Ui, name: &str| {
             if ui.button(name).clicked() {
-                if let Some(ty) = create(name) {
+                if let Some(ty) = self.graph.create(name) {
                     let id = self.graph.add_node(ty);
                     snarl.insert_node(pos, id);
                 }
                 ui.close();
             }
+        };
+        if !own.is_empty() {
+            ui.menu_button("This graph's parts", |ui| own.iter().for_each(|name| add(ui, name)));
         }
+        ui.menu_button("Standard parts", |ui| library_parts().iter().for_each(|p| add(ui, p.name())));
+        NODE_NAMES.iter().for_each(|name| add(ui, name));
     }
 
     fn has_node_menu(&mut self, _: &NodeId) -> bool {
@@ -380,9 +398,12 @@ impl SnarlViewer<NodeId> for GraphViewer<'_> {
             ui.close();
         }
         let inputs = self.graph.node_type(id).map_or(Vec::new(), |t| t.inputs());
-        for (i, port) in inputs.iter().enumerate().filter(|(_, p)| p.kind == Kind::Number) {
+        for (i, port) in inputs.iter().enumerate().filter(|(_, p)| matches!(p.kind, Kind::Number | Kind::Path | Kind::Pick | Kind::Route | Kind::Text)) {
             if ui.button(format!("Set {}…", port.name)).clicked() {
-                *self.typing = Some(Typing { node: id, input: Some(i), text: self.graph.formula(id, i).unwrap_or_default() });
+                // A path is easier to change than to write from nothing.
+                let default = port.default.as_ref().filter(|_| port.kind != Kind::Number).map(ToString::to_string);
+                let text = self.graph.formula(id, i).or(default).unwrap_or_default();
+                *self.typing = Some(Typing { node: id, input: Some(i), text });
                 ui.close();
             }
         }

@@ -16,7 +16,7 @@ use crate::document::graph_text;
 use crate::render::{self, Options};
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
-use node_graph::{Command, Graph, NodeId, Report, Results, catalog};
+use node_graph::{Command, Goal, Graph, NodeId, Report, Results, catalog};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -35,8 +35,8 @@ const MAX_FIX_ROUNDS: usize = 3;
 const MAX_TOKENS: usize = 16_000;
 /// How long one request may take before it counts as failed.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
-/// Seconds `check_fit` may take unless told otherwise, and at most. The editor
-/// waits for it, so the first is short.
+/// Seconds `check_fit` may take unless told otherwise, and at most. Someone is
+/// waiting for the answer, so the first is short.
 const FIT_SECONDS: (f64, f64) = (20.0, 300.0);
 
 /// One line of the assistant panel.
@@ -65,6 +65,7 @@ pub enum Next {
 }
 
 /// One conversation with the model.
+#[derive(Clone)]
 pub struct Assistant {
     model: String,
     messages: Vec<Value>,
@@ -365,6 +366,9 @@ fn patch_op(graph: &mut Graph, op: &Value, names: &mut HashMap<String, NodeId>) 
             Some(name.to_string())
         }
     };
+    if kind == "find_slider" {
+        return Err("find_slider cannot be part of a patch; call it by itself".into());
+    }
     let msg = graph.apply(&command(kind, &input)?)?;
     if let (Some(name), Some(id)) = (name, graph.node_ids().last()) {
         names.insert(name, *id); // a new node always gets the highest id
@@ -375,6 +379,9 @@ fn patch_op(graph: &mut Graph, op: &Value, names: &mut HashMap<String, NodeId>) 
 /// A formula with the names given in a patch replaced by node ids:
 /// `width.N / 2` becomes `n7.N / 2`.
 fn with_node_ids(formula: &str, names: &HashMap<String, NodeId>) -> String {
+    if formula.trim_start().starts_with('"') {
+        return formula.to_string(); // a text, not a formula
+    }
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let mut out = String::new();
     let mut rest = formula;
@@ -422,7 +429,28 @@ formula, not by two Sliders that happen to agree.
 - Name every Slider after what it sets, and each finished part after what it is, with set_name or in the text form: \
 `n3 = Slider(name=\"plate thickness\", value=6, range=1..20)`. The user sees the names in the editor. Wires always use ids.
 - Lengths are in millimetres. Profiles lie on the XY plane; Extrude goes up along +Z.
-- Every port carries a list. Feeding a list (from Series) into an input makes one result per item.
+- Draw a shape that is not a plain rectangle, circle or regular polygon with one Outline rather than by joining and \
+cutting simple solids: rounded plates, slots, brackets, levers, gussets, ribs. Its points can be formulas, so it follows \
+the Sliders. Keep a rounding within its sides with min(), such as `(n0.N, 0, min(n2.N, n0.N / 2))`.
+- Anything round about one axis (knobs, domes, bottles, pulleys, bushings) is one Outline of half its cross-section, \
+wall and hollow included, fed to Revolve: x is the distance from the axis, y the height. Flowing outlines (handles, \
+bottles, vases) use smooth(x, y) points.
+- Finish a solid the way it would be made: Shell hollows it to one wall, Fillet rounds edges and Chamfer bevels them. Cut and \
+join first, then Shell, then round. Say which edges by where they are, such as edges=[vertical & outer] or [near(10, 0, 5)], \
+never by number. If a radius is refused as too large, the message names the place: make it smaller with a formula, \
+such as min(n0.N, n1.N / 3). For a case with rounded corners, round the vertical edges with a radius larger than the wall, \
+then Shell it, or Shell first and round after.
+- Pipes, handles and rails are a Sweep along a route; shapes that change on the way up are a Loft; letters are Text, extruded \
+and then joined, cut or pressed in with Engrave. Real threads (Thread) are slow: use them only if the thread is to be printed.
+- A building block used more than once (a screw boss, a hinge leaf, a foot) is a part: lines `part Name \"what it is\"` … \
+`end` before the nodes in the text form, or define_part. Between them stands a graph of its own, with its own ids. Its \
+named Sliders are the part's inputs: the value is the default, the range what it accepts. What it makes and does not use \
+itself is its output: `S`, or if it makes several things, the name of each. Use it like any node type, `n7 = \
+Boss(hole=2.5, height=n3.N)`, as often as needed, and place it with MoveSolid. Let it have its natural origin at 0, 0, 0. \
+Parts for screws, nuts, washers, bearings and the holes they need are there already, at the end of the node types.
+- To reach a weight, a volume or a size, do not guess at a Slider: find_slider works out its value.
+- Every port carries a list. Feeding a list (from Series) into an input makes one result per item. Rows, grids and rings of \
+solids come from LinearPattern and CircularPattern, then Fuse or CutAll; symmetric parts from Mirror and SolidUnion.
 - Booleans (SolidUnion, SolidDifference, SolidIntersection) work on flat and \
 curved faces at any angle: holes, counterbores, bosses, slots, ball pockets, slanted cuts, crossing pipes. \
 Extrude and Revolve build upright solids; turn them with Rotate and place them with MoveSolid. \
@@ -468,30 +496,57 @@ in the same patch use that name as the node id, e.g. {op: add_node, type: Slider
             json!({ "ops": { "type": "array", "minItems": 1, "items": {
                 "type": "object",
                 "properties": {
-                    "op": { "type": "string", "enum": ["add_node", "remove_node", "connect", "set_input", "disconnect", "set_slider", "set_name"] },
+                    "op": { "type": "string", "enum": ["add_node", "remove_node", "connect", "set_input", "disconnect", "set_slider", "set_name", "define_part", "remove_part"] },
                     "type": { "type": "string", "description": "add_node: a node type from the catalog" },
                     "as": { "type": "string", "description": "add_node: a name for the new node within this patch" },
                     "node": node,
                     "from": pin("connect: the output"),
                     "to": pin("connect: the input"),
                     "input": pin("set_input, disconnect: the input"),
-                    "formula": { "type": "string", "description": "set_input: a number or formula; names given with 'as' work in it, e.g. h.N / 2" },
+                    "formula": { "type": "string", "description": "set_input: a number or formula, or a path, picks, a route or a \"text\" as the node type shows; names given with 'as' work in it, e.g. h.N / 2" },
                     "value": { "type": "number" },
                     "min": { "type": "number" },
                     "max": { "type": "number" },
-                    "name": { "type": "string", "description": "set_name: the node's name" },
+                    "name": { "type": "string", "description": "set_name: the node's name; define_part, remove_part: the part's" },
+                    "about": { "type": "string", "description": "define_part" },
+                    "text": { "type": "string", "description": "define_part" },
                 },
                 "required": ["op"],
             } } }),
             &["ops"],
+        ),
+        tool(
+            "define_part",
+            "Define a reusable part, or change its definition everywhere it is used. Then add nodes of that type.",
+            json!({
+                "name": { "type": "string", "description": "Letters and digits, starting with a capital, such as HingeLeaf" },
+                "about": { "type": "string", "description": "One sentence: what it is, where its origin is" },
+                "text": { "type": "string", "description": "A graph's text form, with ids of its own: named Sliders are the inputs, what it makes are the outputs" },
+            }),
+            &["name", "text"],
+        ),
+        tool("remove_part", "Remove the definition of a part that nothing uses.", json!({ "name": { "type": "string" } }), &["name"]),
+        tool(
+            "find_slider",
+            "Find and set the value of a Slider at which a measure reaches a target, such as a weight, the volume a container \
+holds, or a distance. Put a Volume node on the solid first; for what a container holds, on the solid cut out of it. Says how \
+near it can get if it cannot reach it.",
+            json!({
+                "slider": node,
+                "measure": { "type": "string", "description": "A formula over number outputs, such as n9.V / 1000 (cm3 from mm3) or n9.V * 0.00124 (grams of PLA)" },
+                "target": { "type": "number" },
+                "min": { "type": "number", "description": "Only look from here, not over the Slider's whole range" },
+                "max": { "type": "number" },
+            }),
+            &["slider", "measure", "target"],
         ),
         tool("add_node", "Add a node. The reply gives its id and ports.", json!({ "type": { "type": "string", "description": "A node type from the catalog" } }), &["type"]),
         tool("remove_node", "Remove a node and its wires.", json!({ "node": node }), &["node"]),
         tool("connect", "Wire an output into an input, replacing any wire there.", json!({ "from": pin("The output"), "to": pin("The input") }), &["from", "to"]),
         tool(
             "set_input",
-            "Set a number input to a constant or a formula, replacing any wire there.",
-            json!({ "input": pin("The input"), "formula": { "type": "string", "description": "Such as 90, n0.N / 2 - 5 or max(n1.N, 3)" } }),
+            "Set an input to a constant or a formula, or to what its kind takes: an Outline's path, a Fillet's edges, a Sweep's route, a Text's \"text\". Replaces any wire there.",
+            json!({ "input": pin("The input"), "formula": { "type": "string", "description": "Such as 90, n0.N / 2 - 5 or max(n1.N, 3); for a path [(0, 0), (n0.N, 0, 5), (0, 20)], for edges [top & outer]" } }),
             &["input", "formula"],
         ),
         tool("disconnect", "Remove the wire or formula of an input, which goes back to its default.", json!({ "input": pin("The input") }), &["input"]),
@@ -566,6 +621,22 @@ pub fn command(name: &str, input: &Value) -> Result<Command, String> {
                 _ => return Err("give both min and max, or neither".into()),
             },
         },
+        "define_part" => Command::DefinePart {
+            name: text("name")?.to_string(),
+            about: input.get("about").and_then(Value::as_str).unwrap_or("").to_string(),
+            body: text("text")?.to_string(),
+        },
+        "remove_part" => Command::RemovePart { name: text("name")?.to_string() },
+        "find_slider" => Command::Reach(Goal {
+            slider: node_id(text("slider")?)?,
+            measure: text("measure")?.to_string(),
+            target: number("target").ok_or("find_slider needs a number 'target'")?,
+            range: match (number("min"), number("max")) {
+                (Some(lo), Some(hi)) => Some((lo, hi)),
+                (None, None) => None,
+                _ => return Err("give both min and max, or neither".into()),
+            },
+        }),
         "set_name" => Command::SetName { node: node_id(text("node")?)?, name: text("name")?.to_string() },
         _ => return Err(format!("there is no tool '{name}'")),
     })
@@ -631,6 +702,12 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
             ("disconnect", json!({ "input": "n4.height" }), Command::Disconnect { node: NodeId(4), input: "height".into() }),
             ("set_input", json!({ "input": "n1.x", "formula": "n0.N / 2" }), Command::SetInput { node: NodeId(1), input: "x".into(), value: "n0.N / 2".into() }),
             ("set_input", json!({ "input": "n1.x", "formula": 90 }), Command::SetInput { node: NodeId(1), input: "x".into(), value: "90".into() }),
+            (
+                "find_slider",
+                json!({ "slider": "n0", "measure": "n5.V", "target": 20, "min": 1, "max": 9 }),
+                Command::Reach(Goal { slider: NodeId(0), measure: "n5.V".into(), target: 20.0, range: Some((1.0, 9.0)) }),
+            ),
+            ("define_part", json!({ "name": "Peg", "text": "n0 = Sphere()" }), Command::DefinePart { name: "Peg".into(), about: String::new(), body: "n0 = Sphere()".into() }),
             ("set_name", json!({ "node": "n0", "name": "width" }), Command::SetName { node: NodeId(0), name: "width".into() }),
             ("set_slider", json!({ "node": "n0", "value": 3 }), Command::SetSlider { node: NodeId(0), value: 3.0, range: None }),
             (
@@ -706,7 +783,7 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
         assert_eq!(body["model"], "test-model");
         assert!(body["system"].as_str().unwrap().contains("Extrude(profile: Profile, height: Number = 1) -> S: Solid"));
         let tools: Vec<&str> = body["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(tools, ["write_graph", "patch", "add_node", "remove_node", "connect", "set_input", "disconnect", "set_slider", "set_name", "check", "get_graph", "inspect", "check_fit", "render"]);
+        assert_eq!(tools, ["write_graph", "patch", "define_part", "remove_part", "find_slider", "add_node", "remove_node", "connect", "set_input", "disconnect", "set_slider", "set_name", "check", "get_graph", "inspect", "check_fit", "render"]);
         let prompt = last_message(&next)["content"].as_str().unwrap();
         assert!(prompt.starts_with("make it 8 thick\n\nCurrent graph:\nn0 = Slider"), "{prompt}");
         assert!(prompt.contains("n4 Extrude: solid, volume 3000"), "{prompt}");
@@ -759,6 +836,25 @@ n2 = Rectangle(x=n0.N, y=n1.N)\nn3 = Slider(value=5, range=1..20)\nn4 = Extrude(
         assert_eq!((content[0]["type"].as_str(), content[0]["source"]["media_type"].as_str()), (Some("image"), Some("image/png")));
         assert!(content[1]["text"].as_str().unwrap().contains("View top: right is +x, up is +y"), "{}", content[1]);
         assert!(matches!(ai.log.last(), Some(Entry::Check(t)) if !t.contains("iVBOR")));
+    }
+
+    #[test]
+    fn a_patch_can_draw_an_outline() {
+        let mut g = Graph::new();
+        let ops = json!({ "ops": [
+            { "op": "add_node", "type": "Slider", "as": "w" },
+            { "op": "set_slider", "node": "w", "value": 30, "min": 10, "max": 60 },
+            { "op": "add_node", "type": "Outline", "as": "shape" },
+            { "op": "set_input", "input": "shape.path", "formula": "[(0, 0, 3), (w.N, 0, 3), (w.N, 10), arc(w.N / 2, 14), (0, 10)]" },
+            { "op": "add_node", "type": "Extrude", "as": "plate" },
+            { "op": "connect", "from": "shape.P", "to": "plate.profile" },
+        ] });
+        let reply = run_tool(&mut g, "patch", &ops);
+        assert!(reply.text.contains("Problems:\n  none"), "{}", reply.text);
+        assert!(g.to_text().contains("path=[(0, 0, 3), (n0.N, 0, 3), (n0.N, 10), arc(n0.N / 2, 14), (0, 10)]"), "{}", g.to_text());
+        // A point that cannot be read changes nothing and says which it is.
+        let reply = run_tool(&mut g, "set_input", &json!({ "input": "n1.path", "formula": "[(0, 0), (w, 0), (0, 5)]" }));
+        assert!(matches!(reply.entry, Entry::Refused(_)) && reply.text.contains("point 2: 'w' is not known"), "{}", reply.text);
     }
 
     #[test]

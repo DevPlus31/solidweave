@@ -191,6 +191,11 @@ impl Window {
                 (lo[k], hi[k]) = (lo[k], lo[k] + TAU);
             }
         }
+        if let Some(tip) = surface.tip_angle() {
+            // The stretch of v where ρ > 0, a whole number of turns from 0.
+            let turns = ((lo[1] + hi[1]) / 2.0 / TAU).round() * TAU;
+            (lo[1], hi[1]) = (lo[1].max(turns - tip), hi[1].min(turns + tip));
+        }
         match surface {
             Surface::Sphere { .. } => (lo[1], hi[1]) = (lo[1].max(-FRAC_PI_2), hi[1].min(FRAC_PI_2)),
             Surface::Cone { radius, semi_angle, .. } => lo[1] = lo[1].max(-radius / semi_angle.tan()),
@@ -290,7 +295,8 @@ pub(crate) fn crossings(f: &Window, g: &Window, matters: &dyn Fn(Vec3) -> bool, 
             if k == 0.0 { 0.0 } else { k / (1.0 - k * reach).max(0.0) }
         };
         let kg = tightest(&g.surface, gap.abs() + 2.0 * reach);
-        let kf = if let Surface::Cone { .. } = f.surface { tightest(&f.surface, reach) } else { f.surface.curvature(c) };
+        let varies = matches!(f.surface, Surface::Cone { .. }) || f.surface.reaches_axis();
+        let kf = if varies { tightest(&f.surface, reach) } else { f.surface.curvature(c) };
         let slope = f.surface.normal_at(c).cross(g.surface.normal_at(c)).length();
         // Across the cell the distance changes by its slope and its bend.
         if gap.abs() > slope * reach + (kf + kg) * reach * reach {

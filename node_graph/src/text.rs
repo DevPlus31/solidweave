@@ -15,11 +15,15 @@
 //! value, or `∅` for inputs without one), or omitted. A number input may also
 //! be a constant or a formula; see `formula`. Leading
 //! `key=value` items that are not inputs set the node's state, such as a
-//! Slider's value and range. Any node may have a `name` in double quotes,
+//! Slider's value and range. An Outline's path is a list of points, see
+//! `path`. Any node may have a `name` in double quotes,
 //! which only helps the reader: wires use ids. Node ids are kept as written.
+//! Reusable parts are defined between `part Name` and `end`, see `part`.
 
 use crate::graph::{Graph, NodeId};
-use crate::nodes::create;
+use crate::part::Part;
+use crate::nodes::builtin;
+use std::sync::Arc;
 
 /// One `n<id> = Name(args)` line.
 struct Line<'a> {
@@ -50,7 +54,7 @@ fn parse_line(number: usize, line: &str) -> Result<Option<Line<'_>>, String> {
         .split(|c| {
             quoted ^= c == '"';
             if !quoted {
-                depth += i32::from(c == '(') - i32::from(c == ')');
+                depth += i32::from(matches!(c, '(' | '[')) - i32::from(matches!(c, ')' | ']'));
             }
             c == ',' && !quoted && depth == 0
         })
@@ -65,17 +69,119 @@ fn parse_id(s: &str) -> Option<NodeId> {
     s.strip_prefix('n')?.parse().ok().map(NodeId)
 }
 
+/// A line of the text form: in which part's definition it stands, if any.
+/// The lines `part …` and `end` count as inside.
+pub fn lines_with_part(text: &str) -> impl Iterator<Item = (Option<&str>, &str)> {
+    let mut inside = None;
+    text.lines().map(move |l| {
+        let mut words = l.split_whitespace();
+        let at = match words.next() {
+            Some("part") => {
+                inside = words.next();
+                inside
+            }
+            Some("end") => inside.take(),
+            _ => inside,
+        };
+        (at, l)
+    })
+}
+
+/// A part's definition as written, not read yet.
+struct Block<'a> {
+    number: usize,
+    name: &'a str,
+    about: &'a str,
+    lines: Vec<(usize, &'a str)>,
+}
+
+/// The definitions in a text, and the lines that are not in one.
+type Sections<'a> = (Vec<Block<'a>>, Vec<(usize, &'a str)>);
+
+fn sections(text: &str) -> Result<Sections<'_>, String> {
+    let (mut blocks, mut rest) = (Vec::<Block>::new(), Vec::new());
+    let mut open: Option<Block> = None;
+    for (i, line) in text.lines().enumerate() {
+        let number = i + 1;
+        let words = line.split('#').next().unwrap_or("").trim();
+        if let Some(head) = words.strip_prefix("part").filter(|h| h.starts_with(char::is_whitespace)) {
+            if let Some(b) = &open {
+                return Err(format!("line {number}: part {} has no 'end' before this; parts are not written inside one another", b.name));
+            }
+            let (name, about) = head.trim().split_once(char::is_whitespace).unwrap_or((head.trim(), ""));
+            let about = about.trim();
+            let quoted = about.strip_prefix('"').and_then(|a| a.strip_suffix('"')).filter(|a| !a.contains('"'));
+            let about = quoted.or(about.is_empty().then_some("")).ok_or_else(|| format!("line {number}: expected part {name} \"what it is\""))?;
+            if blocks.iter().any(|b| b.name == name) {
+                return Err(format!("line {number}: part {name} is defined twice"));
+            }
+            if builtin(name).is_some() {
+                return Err(format!("line {number}: {name} is a node type already; give the part another name"));
+            }
+            open = Some(Block { number, name, about, lines: Vec::new() });
+        } else if words == "end" {
+            blocks.push(open.take().ok_or_else(|| format!("line {number}: 'end' without a part"))?);
+        } else {
+            open.as_mut().map_or(&mut rest, |b| &mut b.lines).push((number, line));
+        }
+    }
+    match open {
+        Some(b) => Err(format!("line {}: part {} has no 'end'", b.number, b.name)),
+        None => Ok((blocks, rest)),
+    }
+}
+
+/// Reads the part called `name` after those it uses, and adds it to `done`.
+fn define(name: &str, blocks: &[Block], open: &mut Vec<String>, done: &mut Vec<Arc<Part>>) -> Result<(), String> {
+    let Some(block) = blocks.iter().find(|b| b.name == name).filter(|_| !done.iter().any(|p| p.name() == name)) else { return Ok(()) };
+    let at = |e: String| format!("line {}: {e}", block.number);
+    if open.iter().any(|n| n == name) {
+        return Err(at(format!("part {name} is made of itself")));
+    }
+    open.push(name.to_string());
+    for &(number, line) in &block.lines {
+        if let Some(l) = parse_line(number, line)? {
+            define(l.name, blocks, open, done)?;
+        }
+    }
+    open.pop();
+    let mut graph = build(&block.lines, done)?;
+    graph.set_parts(Vec::new()); // its nodes hold the parts they need
+    done.push(Arc::new(Part::new(block.name, block.about, graph).map_err(at)?));
+    Ok(())
+}
+
 impl Graph {
     /// Builds a graph from its text form; see the module docs. Errors name
     /// the line at fault. Every wire goes through `connect`, so type
     /// mismatches and cycles are refused as they are in an editor.
     pub fn from_text(text: &str) -> Result<Graph, String> {
-        let lines: Vec<Line> =
-            text.lines().enumerate().filter_map(|(i, l)| parse_line(i + 1, l).transpose()).collect::<Result<_, _>>()?;
+        let (blocks, rest) = sections(text)?;
+        build(&rest, &read_parts(&blocks)?)
+    }
+}
+
+fn read_parts(blocks: &[Block]) -> Result<Vec<Arc<Part>>, String> {
+    let mut parts = Vec::new();
+    for b in blocks {
+        define(b.name, blocks, &mut Vec::new(), &mut parts)?;
+    }
+    Ok(parts)
+}
+
+/// Only the parts a text defines.
+pub(crate) fn parts(text: &str) -> Result<Vec<Arc<Part>>, String> {
+    read_parts(&sections(text)?.0)
+}
+
+/// A graph from its nodes' lines.
+fn build(lines: &[(usize, &str)], parts: &[Arc<Part>]) -> Result<Graph, String> {
+        let lines: Vec<Line> = lines.iter().filter_map(|&(i, l)| parse_line(i, l).transpose()).collect::<Result<_, _>>()?;
         let mut g = Graph::new();
+        g.set_parts(parts.to_vec());
         let mut set = Vec::new();
         for l in &lines {
-            let mut ty = create(l.name).ok_or_else(|| format!("line {}: unknown node '{}'", l.number, l.name))?;
+            let mut ty = g.create(l.name).ok_or_else(|| format!("line {}: unknown node '{}'", l.number, l.name))?;
             let inputs = ty.inputs();
             let mut label = "";
             for &(key, value) in &l.args {
@@ -86,7 +192,7 @@ impl Graph {
                 match inputs.iter().position(|p| p.name == key) {
                     // The nodes it reads may come further down.
                     Some(port) => set.push((l.number, l.id, port, key, value)),
-                    None => ty.set_state(key, value).map_err(|e| format!("line {}: {e}", l.number))?,
+                    None => ty = ty.with_state(key, value).map_err(|e| format!("line {}: {e}", l.number))?,
                 }
             }
             g.place_node(l.id, ty).and_then(|()| g.set_label(l.id, label)).map_err(|e| format!("line {}: {e}", l.number))?;
@@ -95,7 +201,6 @@ impl Graph {
             g.set_input(to, port, value).map_err(|e| format!("line {number}: {key}={value}: {e}"))?;
         }
         Ok(g)
-    }
 }
 
 #[cfg(test)]
@@ -222,6 +327,65 @@ n3 = Extrude(profile=n2.C, height=1)
         g.set_number(NodeId(0), 20.0).unwrap();
         g.evaluate();
         assert_eq!(circles(&g), [(-10.0, -12.5, 2.0), (-5.0, -12.5, 2.0), (0.0, -12.5, 2.0)]);
+    }
+
+    #[test]
+    fn an_outline_follows_its_sliders() {
+        let text = "\
+n0 = Slider(name=\"width\", value=40, range=10..100)
+n1 = Slider(name=\"corner radius\", value=5, range=0..30)
+n2 = Outline(path=[(0, 0, n1.N), (n0.N, 0, n1.N), (n0.N, 20), arc(n0.N / 2, 30), (0, 20)])
+n3 = Circle(x=n0.N / 2, y=15, radius=4)
+n4 = Difference(outer=n2.P, holes=n3.C)
+n5 = Extrude(profile=n4.P, height=2)
+";
+        let mut g = Graph::from_text(text).unwrap();
+        let path = "(path=[(0, 0, n1.N), (n0.N, 0, n1.N), (n0.N, 20), arc(n0.N / 2, 30), (0, 20)])";
+        assert!(g.to_text().contains(path) && Graph::from_text(&g.to_text()).unwrap().to_text() == g.to_text());
+        assert_eq!(g.wires().iter().filter(|w| w.to == NodeId(2)).count(), 2, "one wire for each Slider it reads");
+        // The bow over a chord of w rising 10 belongs to a circle of radius
+        // (w²/4 + 100) / 20.
+        let volume = |w: f64, r: f64| {
+            let pi = std::f64::consts::PI;
+            let big = (w * w / 4.0 + 100.0) / 20.0;
+            let turn = 4.0 * (20.0 / w).atan();
+            2.0 * (20.0 * w - 2.0 * r * r * (1.0 - pi / 4.0) + big * big * (turn - turn.sin()) / 2.0 - 16.0 * pi)
+        };
+        for (w, r) in [(40.0, 5.0), (60.0, 12.5), (30.0, 0.0)] {
+            g.set_number(NodeId(0), w).unwrap();
+            g.set_number(NodeId(1), r).unwrap();
+            let report = g.check();
+            assert!(report.is_ok(), "{report}");
+            let found = g.solids_of(NodeId(5))[0].volume();
+            assert!((found - volume(w, r)).abs() < 1e-6, "{w}, {r}: {found} vs {}", volume(w, r));
+        }
+        let seen = g.inspect(NodeId(2)).unwrap();
+        assert!(seen.contains("profile: 4 corners and 1 arc, x 0 to 30, y 0 to 30"), "{seen}");
+        // A setting that cannot be drawn is an error of the node.
+        g.set_number(NodeId(1), 20.0).unwrap();
+        g.evaluate();
+        assert!(g.error(NodeId(2)).unwrap().contains("make the radius smaller"), "{:?}", g.error(NodeId(2)));
+    }
+
+    #[test]
+    fn outline_inputs_default_to_a_rectangle_and_take_lists() {
+        let mut g = Graph::from_text("n0 = Series(start=2, step=2, count=3)\nn1 = Outline(path=[(0, 0), (n0.S, 0), (0, 2)])\nn2 = Extrude(profile=n1.P)\nn3 = Outline()").unwrap();
+        g.evaluate();
+        let volumes: Vec<f64> = g.solids_of(NodeId(2)).iter().map(|s| s.volume()).collect();
+        assert!(volumes.len() == 3 && volumes.iter().zip([2.0, 4.0, 6.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{volumes:?}");
+        let default = "[(0, 0), (10, 0), (10, 5), (0, 5)]";
+        assert!(g.to_text().contains(&format!("n3 = Outline(path={default})")));
+        g.set_input(NodeId(3), 0, "[(0,0),(1,0),(0,1)]").unwrap();
+        assert!(g.is_set(NodeId(3), 0));
+        g.set_input(NodeId(3), 0, "[(0,0),(10,0),(10,5),(0,5)]").unwrap();
+        assert!(!g.is_set(NodeId(3), 0), "the default again, spaced differently");
+        // Only numbers go in, and nothing else can be wired to a path.
+        assert!(g.set_input(NodeId(3), 0, "[(n1.P, 0), (1, 0), (0, 1)]").unwrap_err().contains("formulas work on numbers"));
+        assert!(g.set_input(NodeId(3), 0, "n1.P").unwrap_err().contains("type mismatch"));
+        assert!(g.set_input(NodeId(3), 0, "12").unwrap_err().contains("a path is a list of points"));
+        let mut g = Graph::from_text("n0 = Outline(path=[(0, 0), (4, 4), (4, 0), (0, 3)])").unwrap();
+        g.evaluate();
+        assert_eq!(g.error(NodeId(0)), Some("the outline crosses or touches itself"));
     }
 
     #[test]

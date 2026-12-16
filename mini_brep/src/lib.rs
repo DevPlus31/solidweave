@@ -19,12 +19,20 @@
 //! Rc<RefCell<..>> graphs and keeps the structure easy to serialize and copy.
 
 pub mod parallel;
+mod along;
 mod boolean;
 mod curved;
+mod local;
+mod ring;
+mod round;
+mod shell;
 mod shells;
 mod traced;
 mod trim;
+pub use along::RoutePoint;
 pub use boolean::{BooleanError, BooleanOp};
+pub use local::{Pick, ShapeError};
+use ring::dist_2d;
 pub use traced::Traced;
 
 use std::collections::HashMap;
@@ -247,6 +255,11 @@ pub enum Surface {
     /// ρ = radius · cos v, h = radius · sin v; v = ±π/2 at the poles.
     Sphere { center: Vec3, axis: Vec3, ref_dir: Vec3, radius: f64 },
     /// ρ = major + minor · cos v, h = minor · sin v.
+    ///
+    /// Only the part with ρ > 0 belongs to it, which matters when the tube's
+    /// circle reaches the axis (minor ≥ |major|). The major radius may be
+    /// negative then: the circle's centre lies beyond the axis, and a flat arc
+    /// of it sweeps a barrel.
     Torus { origin: Vec3, axis: Vec3, ref_dir: Vec3, major_radius: f64, minor_radius: f64 },
 }
 
@@ -375,6 +388,20 @@ impl Surface {
         }
     }
 
+    /// Whether it is a torus whose tube's circle reaches the axis. Its surface
+    /// ends there, in a point.
+    pub(crate) fn reaches_axis(&self) -> bool {
+        matches!(*self, Surface::Torus { major_radius, minor_radius, .. } if minor_radius >= major_radius)
+    }
+
+    /// The v, and −v, at which such a torus ends on its axis.
+    pub(crate) fn tip_angle(&self) -> Option<f64> {
+        match *self {
+            Surface::Torus { major_radius, minor_radius, .. } if self.reaches_axis() => Some((-major_radius / minor_radius).acos()),
+            _ => None,
+        }
+    }
+
     /// At least the greatest curvature near the surface point nearest to `p`.
     pub(crate) fn curvature(&self, p: Vec3) -> f64 {
         match *self {
@@ -384,7 +411,15 @@ impl Surface {
                 let d = p - origin;
                 1.0 / (d - axis * d.dot(axis)).length().max(1e-300)
             }
-            Surface::Torus { major_radius, minor_radius, .. } => 1.0 / minor_radius.min(major_radius - minor_radius),
+            Surface::Torus { origin, axis, major_radius, minor_radius, .. } => {
+                let inner = if self.reaches_axis() {
+                    let d = p - origin;
+                    (d - axis * d.dot(axis)).length().max(1e-300)
+                } else {
+                    major_radius - minor_radius
+                };
+                1.0 / minor_radius.min(inner)
+            }
         }
     }
 }
@@ -420,6 +455,13 @@ pub struct Edge {
 pub struct CoEdge {
     pub edge: EdgeId,
     pub forward: bool,
+}
+
+impl CoEdge {
+    /// The same edge the other way.
+    pub fn reversed(self) -> CoEdge {
+        CoEdge { forward: !self.forward, ..self }
+    }
 }
 
 /// A closed ring of coedges. Seen from outside the solid, outer loops run
@@ -594,9 +636,31 @@ impl Brep {
         self.carried(&|dir| dir, &|p| p + d)
     }
 
+    /// The mirror image across the plane through `point` square to `normal`.
+    pub fn mirrored(&self, point: Vec3, normal: Vec3) -> Brep {
+        let n = normal.normalize();
+        let turn = |d: Vec3| d - n * (2.0 * d.dot(n));
+        let mut out = self.carried(&turn, &|p| point + turn(p - point));
+        // A circle turns the other way round its axis's image, and a surface's
+        // u runs backwards.
+        for e in &mut out.edges {
+            if let Curve::Circle { axis, .. } | Curve::Ellipse { axis, .. } = &mut e.curve {
+                *axis = -*axis;
+            }
+        }
+        for f in &mut out.faces {
+            f.uv_rect = f.uv_rect.map(|[lo, hi]| curved::tidy([[-hi[0], lo[1]], [-lo[0], hi[1]]]));
+            for lp in std::iter::once(&mut f.outer).chain(&mut f.holes) {
+                lp.coedges.reverse();
+                lp.coedges.iter_mut().for_each(|ce| *ce = ce.reversed());
+            }
+        }
+        out
+    }
+
     /// The solid under a rigid motion: `turn` carries directions, `point`
     /// carries points.
-    fn carried(&self, turn: &dyn Fn(Vec3) -> Vec3, point: &dyn Fn(Vec3) -> Vec3) -> Brep {
+    pub(crate) fn carried(&self, turn: &dyn Fn(Vec3) -> Vec3, point: &dyn Fn(Vec3) -> Vec3) -> Brep {
         let surface = |s: &Surface| {
             let mut s = s.clone();
             match &mut s {
@@ -639,7 +703,7 @@ impl Brep {
 
     /// Extrudes a profile straight up by `height`. Every hole becomes a
     /// through-hole (genus + 1). A circle becomes a cylinder face with one
-    /// seam edge. Polygons may run either way. The profile should pass
+    /// seam edge, an arc a part of a cylinder. Rings may run either way. The profile should pass
     /// `Profile::validate`; this only asserts the basics.
     pub fn extrude(profile: &Profile, height: f64) -> Self {
         assert!(profile.rings().all(Ring::is_proper) && height > TOLERANCE);
@@ -651,13 +715,13 @@ impl Brep {
             .chain(profile.holes.iter().map(|h| (h.oriented(false), false)))
             .collect();
 
-        // Corners: a polygon's, or one point on a circle, at the bottom and top.
+        // Corners, or one point on a circle, at the bottom and top.
         let corners: Vec<(Vec<VertexId>, Vec<VertexId>)> = rings
             .iter()
             .map(|(ring, _)| {
                 let pts = match ring {
-                    Ring::Polygon(p) => p.clone(),
                     Ring::Circle { center, radius } => vec![*center + x * *radius],
+                    r => r.corners().expect("not a circle").iter().map(|c| c.point).collect(),
                 };
                 let bot = pts.iter().map(|&p| b.add_vertex(p)).collect();
                 let top = pts.iter().map(|&p| b.add_vertex(p + up)).collect();
@@ -665,26 +729,29 @@ impl Brep {
             })
             .collect();
 
-        // Cap loops. The bottom cap faces down (-Z), so its loops run the other way.
-        let (mut bottom_loops, mut top_loops, mut circles) = (Vec::new(), Vec::new(), Vec::new());
+        // Cap loops. The bottom cap faces down (-Z), so its loops run the
+        // other way. `sides` has each ring's sides at the bottom and top, all
+        // running the ring's way.
+        let back = |ce: CoEdge| CoEdge { forward: !ce.forward, ..ce };
+        let (mut bottom_loops, mut top_loops, mut sides) = (Vec::new(), Vec::new(), Vec::new());
         for ((ring, ccw), (bot, top)) in rings.iter().zip(&corners) {
-            match ring {
-                Ring::Polygon(_) => {
-                    let rev: Vec<VertexId> = bot.iter().rev().copied().collect();
-                    bottom_loops.push(b.make_loop(&rev));
-                    top_loops.push(b.make_loop(top));
-                    circles.push(None);
-                }
+            let (low, high): (Vec<CoEdge>, Vec<CoEdge>) = match ring {
                 Ring::Circle { center, radius } => {
                     // Circles turn counter-clockwise seen from +Z.
                     let circle = |c: Vec3| Curve::Circle { center: c, axis: z, ref_dir: x, radius: *radius };
                     let cb = b.add_edge(circle(*center), bot[0], bot[0]);
                     let ct = b.add_edge(circle(*center + up), top[0], top[0]);
-                    bottom_loops.push(Loop { coedges: vec![CoEdge { edge: cb, forward: !ccw }] });
-                    top_loops.push(Loop { coedges: vec![CoEdge { edge: ct, forward: *ccw }] });
-                    circles.push(Some((cb, ct)));
+                    (vec![CoEdge { edge: cb, forward: *ccw }], vec![CoEdge { edge: ct, forward: *ccw }])
                 }
-            }
+                r => {
+                    let c = r.corners().expect("not a circle");
+                    let n = c.len();
+                    (0..n).map(|i| [bot, top].map(|v| b.side_between(v[i], v[(i + 1) % n], c[i].bulge)).into()).unzip()
+                }
+            };
+            bottom_loops.push(Loop { coedges: low.iter().rev().copied().map(back).collect() });
+            top_loops.push(Loop { coedges: high.clone() });
+            sides.push((low, high));
         }
         let base = b.point(corners[0].0[0]);
         let mut caps = Vec::new();
@@ -696,32 +763,47 @@ impl Brep {
 
         // Walls. Around a hole they face into the hole, away from the material.
         let mut faces = caps;
-        for (((ring, ccw), (bot, top)), circle) in rings.iter().zip(&corners).zip(&circles) {
-            match (ring, circle) {
-                (Ring::Circle { center, radius }, Some((cb, ct))) => {
-                    let seam = b.add_edge(Curve::Line { origin: b.point(bot[0]), dir: z }, bot[0], top[0]);
-                    let ce = |edge: EdgeId, forward| CoEdge { edge, forward };
-                    // Outer wall: along the bottom, up the seam, back along the
-                    // top, down the seam. A hole's wall runs the other way.
-                    let coedges = if *ccw {
-                        vec![ce(*cb, true), ce(seam, true), ce(*ct, false), ce(seam, false)]
-                    } else {
-                        vec![ce(seam, true), ce(*ct, true), ce(seam, false), ce(*cb, false)]
-                    };
-                    let surface = Surface::Cylinder { origin: *center, axis: z, ref_dir: x, radius: *radius };
-                    faces.push(b.add_rect_face(surface, *ccw, Loop { coedges }, [[0.0, 0.0], [TAU, height]]));
-                }
-                _ => {
-                    let n = bot.len();
-                    for i in 0..n {
-                        let j = (i + 1) % n;
-                        faces.push(b.add_planar_face(&[bot[i], bot[j], top[j], top[i]], &[]));
-                    }
-                }
+        for ((bot, top), (low, high)) in corners.iter().zip(&sides) {
+            let n = bot.len();
+            for i in 0..n {
+                let (j, low, high) = ((i + 1) % n, low[i], high[i]);
+                let Curve::Circle { center, ref_dir, radius, .. } = b.edges[low.edge.0].curve else {
+                    faces.push(b.add_planar_face(&[bot[i], bot[j], top[j], top[i]], &[]));
+                    continue;
+                };
+                // A side turning left has the material on its inside, so its
+                // wall faces away from the axis.
+                let outward = low.forward;
+                let [up_i, up_j] = if i == j {
+                    let seam = b.add_edge(Curve::Line { origin: b.point(bot[i]), dir: z }, bot[i], top[i]);
+                    [CoEdge { edge: seam, forward: true }; 2]
+                } else {
+                    [i, j].map(|k| b.coedge_between(bot[k], top[k]))
+                };
+                // Along the bottom, up, back along the top, down; started where
+                // the angle round the axis is 0.
+                let coedges = if outward { vec![low, up_j, back(high), back(up_i)] } else { vec![up_j, back(high), back(up_i), low] };
+                let surface = Surface::Cylinder { origin: center, axis: z, ref_dir, radius };
+                let turn = b.edge_range(low.edge).1;
+                faces.push(b.add_rect_face(surface, outward, Loop { coedges }, [[0.0, 0.0], [turn, height]]));
             }
         }
         b.add_shell(faces);
         b
+    }
+
+    /// A side of a ring from `a` to `b`, straight or an arc; see [`Corner`].
+    fn side_between(&mut self, a: VertexId, b: VertexId, bulge: f64) -> CoEdge {
+        if bulge == 0.0 {
+            return self.coedge_between(a, b);
+        }
+        // An arc turns counter-clockwise on its circle, from angle 0.
+        let (center, radius) = ring::arc_circle(self.point(a), self.point(b), bulge);
+        let forward = bulge > 0.0;
+        let (start, end) = if forward { (a, b) } else { (b, a) };
+        let ref_dir = (self.point(start) - center).normalize();
+        let circle = Curve::Circle { center, axis: Vec3::new(0.0, 0.0, 1.0), ref_dir, radius };
+        CoEdge { edge: self.add_edge(circle, start, end), forward }
     }
 
     /// Axis-aligned box from `min` with size (dx, dy, dz).
@@ -738,66 +820,61 @@ impl Brep {
     /// Revolves a closed polygon a full turn round the Z axis. Points are
     /// `[r, z]`: distance from the axis (≥ 0) and height. The profile should
     /// pass `check_revolve_profile`.
-    ///
-    /// Each profile edge sweeps out one face: a horizontal edge a flat disc or
-    /// ring, a vertical one a cylinder, a slanted one a cone (with its tip on
-    /// the axis if the edge reaches it). Edges lying on the axis sweep
-    /// nothing. Each corner off the axis sweeps a circle; each curved face is
-    /// closed by a seam at u = 0, used twice, as for `extrude`.
     pub fn revolve(profile: &[[f64; 2]]) -> Self {
-        assert!(check_revolve_profile(profile).is_ok(), "invalid revolve profile");
-        let mut pts = profile.to_vec();
-        if signed_area_rz(&pts) < 0.0 {
-            pts.reverse(); // counter-clockwise in (r, z): material on the left
-        }
-        let n = pts.len();
-        let on_axis = |p: [f64; 2]| p[0] <= TOLERANCE;
+        Self::revolve_path(&straight(profile))
+    }
+
+    /// Revolves a closed outline of straight sides and arcs a full turn round
+    /// the Z axis. It is drawn in the XY plane: x is the distance from the
+    /// axis and y the height. It should pass `check_revolve_path`.
+    ///
+    /// Each side sweeps out one face: a horizontal line a flat disc or ring, a
+    /// vertical one a cylinder, a slanted one a cone (with its tip on the axis
+    /// if the side reaches it), an arc a part of a sphere if its centre is on
+    /// the axis, else of a torus. Sides lying on the axis sweep nothing. Each
+    /// corner off the axis sweeps a circle; each curved face is closed by a
+    /// seam at u = 0, used twice, as for `extrude`.
+    pub fn revolve_path(outline: &[Corner]) -> Self {
+        assert!(check_revolve_path(outline).is_ok(), "invalid revolve profile");
+        let sides = sweeping_sides(outline);
+        let n = sides.len();
+        let on_axis = |i: usize| sides[i].a[0] <= TOLERANCE;
         let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
-        let at = |p: [f64; 2]| Vec3::new(p[0], 0.0, p[1]);
 
         let mut b = Brep::new();
-        // One vertex per corner that a circle or a cone tip needs.
+        // One vertex per corner that a circle, a cone's tip or a pole needs.
         let mut vertex: Vec<Option<VertexId>> = vec![None; n];
         let mut circle: Vec<Option<EdgeId>> = vec![None; n];
         for i in 0..n {
-            // A corner on the axis needs a vertex only as a cone's tip: the
-            // centre of a flat disc is not on any edge.
-            let (prev, next) = (pts[(i + n - 1) % n], pts[(i + 1) % n]);
-            let slanted_to = |q: [f64; 2]| !on_axis(q) && (q[1] - pts[i][1]).abs() > TOLERANCE;
-            let tip = on_axis(pts[i]) && (slanted_to(prev) || slanted_to(next));
-            if !on_axis(pts[i]) || tip {
-                vertex[i] = Some(b.add_vertex(at(pts[i])));
+            // A corner on the axis needs a vertex only where a curved face
+            // ends: the centre of a flat disc is not on any edge.
+            let [r, h] = sides[i].a;
+            let tip = [&sides[(i + n - 1) % n], &sides[i]].iter().any(|s| !s.on_axis() && !s.is_flat());
+            if !on_axis(i) || tip {
+                vertex[i] = Some(b.add_vertex(x * r + z * h));
             }
-            if let (false, Some(v)) = (on_axis(pts[i]), vertex[i]) {
-                let c = Curve::Circle { center: z * pts[i][1], axis: z, ref_dir: x, radius: pts[i][0] };
-                circle[i] = Some(b.add_edge(c, v, v));
+            if let (false, Some(v)) = (on_axis(i), vertex[i]) {
+                circle[i] = Some(b.add_edge(Curve::Circle { center: z * h, axis: z, ref_dir: x, radius: r }, v, v));
             }
         }
 
         let mut faces = Vec::new();
-        for i in 0..n {
+        for (i, side) in sides.iter().enumerate().filter(|(_, s)| !s.on_axis()) {
             let j = (i + 1) % n;
-            if on_axis(pts[i]) && on_axis(pts[j]) {
-                continue; // on the axis: sweeps no area
-            }
             // Every face uses circle i forwards and circle j backwards, so
             // each circle is used once each way by its two faces.
             let (ci, cj) = (circle[i].map(|e| CoEdge { edge: e, forward: true }), circle[j].map(|e| CoEdge { edge: e, forward: false }));
-            if (pts[j][1] - pts[i][1]).abs() <= TOLERANCE {
-                let (outer, hole) = if pts[i][0] > pts[j][0] { (ci, cj) } else { (cj, ci) };
+            let (surface, sense, v) = side.surface();
+            let Some([v0, v1]) = v else {
+                let (outer, hole) = if side.a[0] > side.b[0] { (ci, cj) } else { (cj, ci) };
                 let outer = Loop { coedges: vec![outer.expect("the larger circle exists")] };
                 let holes = hole.map(|h| Loop { coedges: vec![h] }).into_iter().collect();
-                faces.push(b.add_face(revolved_surface(pts[i], pts[j]).0, true, outer, holes));
+                faces.push(b.add_face(surface, sense, outer, holes));
                 continue;
-            }
+            };
             let (vi, vj) = (vertex[i].expect("corner vertex"), vertex[j].expect("corner vertex"));
-            let seam = b.add_edge(Curve::Line { origin: at(pts[i]), dir: (at(pts[j]) - at(pts[i])).normalize() }, vi, vj);
-            let coedges: Vec<CoEdge> = [ci, Some(CoEdge { edge: seam, forward: true }), cj, Some(CoEdge { edge: seam, forward: false })]
-                .into_iter()
-                .flatten()
-                .collect();
-            let (surface, sense, v) = revolved_surface(pts[i], pts[j]);
-            let [v0, v1] = v.expect("not flat, so a cylinder or cone");
+            let seam = b.side_edge(side, x, vi, vj);
+            let coedges = [ci, Some(seam), cj, Some(seam.reversed())].into_iter().flatten().collect();
             faces.push(b.add_rect_face(surface, sense, Loop { coedges }, [[0.0, v0], [TAU, v1]]));
         }
         b.add_shell(faces);
@@ -807,49 +884,48 @@ impl Brep {
     /// Revolves a closed polygon by `angle` radians (more than 0, less than a
     /// full turn; use `revolve` for that) from the XZ plane towards +Y. Points
     /// are as for `revolve`.
-    ///
-    /// Each profile edge off the axis sweeps out a four-sided face, or a
-    /// three-sided one where an end is on the axis, and the profile itself
-    /// closes the solid at both ends. Edges on the axis are shared by the two
-    /// end faces.
     pub fn revolve_part(profile: &[[f64; 2]], angle: f64) -> Self {
-        assert!(check_revolve_profile(profile).is_ok(), "invalid revolve profile");
+        Self::revolve_path_part(&straight(profile), angle)
+    }
+
+    /// Revolves an outline, as for `revolve_path`, by `angle` radians (more
+    /// than 0, less than a full turn) from the XZ plane towards +Y.
+    ///
+    /// Each side off the axis sweeps out a four-sided face, or one with fewer
+    /// sides where it ends on the axis, and the outline itself closes the
+    /// solid at both ends. Sides on the axis are shared by the two end faces.
+    pub fn revolve_path_part(outline: &[Corner], angle: f64) -> Self {
+        assert!(check_revolve_path(outline).is_ok(), "invalid revolve profile");
         assert!(angle > 0.0 && angle < TAU, "angle must be a part of a turn");
-        let mut pts = profile.to_vec();
-        if signed_area_rz(&pts) < 0.0 {
-            pts.reverse(); // counter-clockwise in (r, z): material on the left
-        }
-        let n = pts.len();
-        let on_axis = |i: usize| pts[i][0] <= TOLERANCE;
+        let sides = sweeping_sides(outline);
+        let n = sides.len();
+        let on_axis = |i: usize| sides[i].a[0] <= TOLERANCE;
         let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
         let x_end = Vec3::new(angle.cos(), angle.sin(), 0.0);
 
         let mut b = Brep::new();
         // Each corner at the start and at the end; the same vertex on the axis.
-        let start: Vec<VertexId> = pts.iter().map(|p| b.add_vertex(x * p[0] + z * p[1])).collect();
-        let end: Vec<VertexId> = (0..n).map(|i| if on_axis(i) { start[i] } else { b.add_vertex(x_end * pts[i][0] + z * pts[i][1]) }).collect();
+        let start: Vec<VertexId> = sides.iter().map(|s| b.add_vertex(x * s.a[0] + z * s.a[1])).collect();
+        let end: Vec<VertexId> =
+            (0..n).map(|i| if on_axis(i) { start[i] } else { b.add_vertex(x_end * sides[i].a[0] + z * sides[i].a[1]) }).collect();
         let arc: Vec<Option<EdgeId>> = (0..n)
             .map(|i| {
-                let circle = Curve::Circle { center: z * pts[i][1], axis: z, ref_dir: x, radius: pts[i][0] };
+                let circle = Curve::Circle { center: z * sides[i].a[1], axis: z, ref_dir: x, radius: sides[i].a[0] };
                 (!on_axis(i)).then(|| b.add_edge(circle, start[i], end[i]))
             })
             .collect();
-        // The profile's edges, at the start and at the end.
-        let (start_loop, end_loop) = (b.make_loop(&start), b.make_loop(&end));
+        // The outline's sides, at the start and at the end.
+        let mut ring = |r: Vec3, v: &[VertexId]| Loop { coedges: (0..n).map(|i| b.side_edge(&sides[i], r, v[i], v[(i + 1) % n])).collect() };
+        let (start_loop, end_loop) = (ring(x, &start), ring(x_end, &end));
 
         let mut faces = Vec::new();
-        for i in 0..n {
-            let j = (i + 1) % n;
-            if on_axis(i) && on_axis(j) {
-                continue;
-            }
-            let back = |ce: CoEdge| CoEdge { forward: !ce.forward, ..ce };
+        for (i, side) in sides.iter().enumerate().filter(|(_, s)| !s.on_axis()) {
             let along = |k: usize, forward| arc[k].map(|edge| CoEdge { edge, forward });
             // Out along corner i, up the end profile, back along corner j,
             // down the start profile.
-            let coedges = [along(i, true), Some(end_loop.coedges[i]), along(j, false), Some(back(start_loop.coedges[i]))];
+            let coedges = [along(i, true), Some(end_loop.coedges[i]), along((i + 1) % n, false), Some(start_loop.coedges[i].reversed())];
             let outer = Loop { coedges: coedges.into_iter().flatten().collect() };
-            let (surface, sense, v) = revolved_surface(pts[i], pts[j]);
+            let (surface, sense, v) = side.surface();
             let downward = surface.revolution().is_some_and(|(_, axis, _)| axis.dot(z) < 0.0);
             faces.push(match v {
                 Some([v0, v1]) => {
@@ -861,13 +937,25 @@ impl Brep {
             });
         }
         // The ends: the profile, seen from before the start and after the end.
-        let origin = z * pts[0][1];
+        let origin = z * sides[0].a[1];
         let out = Vec3::new(0.0, -1.0, 0.0);
         faces.push(b.add_face(Surface::Plane { origin, normal: out }, true, start_loop, vec![]));
-        let reversed = Loop { coedges: end_loop.coedges.iter().rev().map(|ce| CoEdge { forward: !ce.forward, ..*ce }).collect() };
+        let reversed = Loop { coedges: end_loop.coedges.iter().rev().map(|ce| ce.reversed()).collect() };
         faces.push(b.add_face(Surface::Plane { origin, normal: z.cross(x_end) }, true, reversed, vec![]));
         b.add_shell(faces);
         b
+    }
+
+    /// The edge a side of a revolved outline makes in the half-plane through
+    /// the Z axis and `r`, from `a` to `b`.
+    fn side_edge(&mut self, side: &SweptSide, r: Vec3, a: VertexId, b: VertexId) -> CoEdge {
+        let Some(SweptArc { center: [cr, cz], radius, turn, .. }) = side.arc else { return self.coedge_between(a, b) };
+        // Its angle runs from outwards to upwards, as v does on the surface.
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let circle = Curve::Circle { center: r * cr + z * cz, axis: r.cross(z), ref_dir: r, radius };
+        let forward = turn > 0.0;
+        let (start, end) = if forward { (a, b) } else { (b, a) };
+        CoEdge { edge: self.add_edge(circle, start, end), forward }
     }
 
     /// A bent rod: a circle of `minor_radius`, `major_radius` from the
@@ -937,61 +1025,164 @@ impl Brep {
     }
 }
 
-/// The surface an edge from `[r, z]` corner `a` to corner `b` sweeps round the
-/// Z axis, for a profile running counter-clockwise: the surface, whether its
-/// normal points out of the solid, and for a curved one its range of v.
-fn revolved_surface(a: [f64; 2], b: [f64; 2]) -> (Surface, bool, Option<[f64; 2]>) {
-    let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
-    let ([ra, za], [rb, zb]) = (a, b);
-    let (dr, dz) = (rb - ra, zb - za);
-    if dz.abs() <= TOLERANCE {
-        // The outward normal is (dz, −dr) in (r, z), so it faces down when
-        // the edge runs outwards.
-        return (Surface::Plane { origin: z * za, normal: z * -dr.signum() }, true, None);
-    }
-    // A curved surface's normal points away from the axis, and so does the
-    // solid's outside exactly when the edge runs upwards.
-    let sense = dz > 0.0;
-    if dr.abs() <= TOLERANCE {
-        let s = Surface::Cylinder { origin: Vec3::new(0.0, 0.0, 0.0), axis: z, ref_dir: x, radius: ra };
-        return (s, sense, Some([za.min(zb), za.max(zb)]));
-    }
-    // The cone's axis points from its narrow end to its wide end, so its
-    // semi-angle is positive: NVIDIA's validator requires (0, π/2) (BA_515),
-    // although the schema allows (−π/2, π/2). v runs from 0 at the narrow end.
-    let ((r_narrow, z_narrow), z_wide) = if ra < rb { ((ra, za), zb) } else { ((rb, zb), za) };
-    let axis = z * (z_wide - z_narrow).signum();
-    let s = Surface::Cone { origin: z * z_narrow, axis, ref_dir: x, radius: r_narrow, semi_angle: (dr.abs() / dz.abs()).atan() };
-    (s, sense, Some([0.0, dz.abs()]))
+/// The corners of a polygon of `[r, z]` points.
+fn straight(profile: &[[f64; 2]]) -> Vec<Corner> {
+    profile.iter().map(|p| Corner { point: Vec3::new(p[0], p[1], 0.0), bulge: 0.0 }).collect()
 }
 
-/// Twice the signed area of an (r, z) polygon (positive = counter-clockwise).
-fn signed_area_rz(p: &[[f64; 2]]) -> f64 {
-    (0..p.len()).map(|i| p[i][0] * p[(i + 1) % p.len()][1] - p[(i + 1) % p.len()][0] * p[i][1]).sum()
+/// One side of an outline to revolve, from `a` to `b`, both `[r, z]`.
+#[derive(Debug, Clone, Copy)]
+struct SweptSide {
+    a: [f64; 2],
+    b: [f64; 2],
+    arc: Option<SweptArc>,
 }
 
-/// Checks a profile for `Brep::revolve`: a simple polygon in the half-plane
-/// r ≥ 0 that touches the axis, if at all, along one stretch of edges. A
-/// lone corner on the axis would pinch the solid to a point; two separate
-/// stretches would enclose a hollow.
+#[derive(Debug, Clone, Copy)]
+struct SweptArc {
+    center: [f64; 2],
+    radius: f64,
+    /// The angle it starts at, and how far it turns, positive from r to z.
+    from: f64,
+    turn: f64,
+}
+
+/// The sides of an outline, turned to run counter-clockwise in (r, z), so with
+/// the material on the left.
+fn sweeping_sides(outline: &[Corner]) -> Vec<SweptSide> {
+    let corners = Ring::Path(outline.to_vec()).oriented(true).corners().expect("a path");
+    (0..corners.len()).map(|i| SweptSide::new(corners[i], corners[(i + 1) % corners.len()])).collect()
+}
+
+impl SweptSide {
+    fn new(from: Corner, to: Corner) -> SweptSide {
+        let (a, b) = ([from.point.x, from.point.y], [to.point.x, to.point.y]);
+        let arc = (from.bulge != 0.0).then(|| {
+            let (c, mut radius) = ring::arc_circle(from.point, to.point, from.bulge);
+            let mut center = [c.x, c.y];
+            if center[0].abs() <= TOLERANCE * radius.max(1.0) {
+                // On the axis but for rounding: a sphere.
+                center[0] = 0.0;
+                radius = a[0].hypot(a[1] - center[1]);
+            }
+            let arc = SweptArc { center, radius, from: (a[1] - center[1]).atan2(a[0] - center[0]), turn: 4.0 * from.bulge.atan() };
+            // A smooth dome arrives at the axis square to it. Rounded numbers
+            // never say that exactly, so take it as meant if they say it to
+            // three digits.
+            let at_axis = a[0] <= TOLERANCE || b[0] <= TOLERANCE;
+            let square = if at_axis { SweptArc::to_pole(a, b) } else { None };
+            square.filter(|s| dist_2d(s.middle(), arc.middle()) <= 1e-3 * dist_2d(a, b)).unwrap_or(arc)
+        });
+        SweptSide { a, b, arc }
+    }
+
+    /// A side along the axis sweeps nothing.
+    fn on_axis(&self) -> bool {
+        self.arc.is_none() && self.a[0] <= TOLERANCE && self.b[0] <= TOLERANCE
+    }
+
+    /// Sweeps a disc or a flat ring.
+    fn is_flat(&self) -> bool {
+        self.arc.is_none() && (self.b[1] - self.a[1]).abs() <= TOLERANCE
+    }
+
+    /// What it sweeps round the Z axis: the surface, whether its normal points
+    /// out of the solid, and for a curved one its range of v.
+    fn surface(&self) -> (Surface, bool, Option<[f64; 2]>) {
+        let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let ([ra, za], [rb, zb]) = (self.a, self.b);
+        if let Some(SweptArc { center: [cr, cz], radius, from, turn }) = self.arc {
+            // The surface's normal points away from the arc's centre, and so
+            // does the solid's outside when the centre is on its left.
+            let sense = turn > 0.0;
+            let (mut v0, mut v1) = (from.min(from + turn), from.max(from + turn));
+            if cr == 0.0 {
+                let s = Surface::Sphere { center: z * cz, axis: z, ref_dir: x, radius };
+                return (s, sense, Some([v0, v1]));
+            }
+            let turns = ((v1 / TAU - 1e-9).ceil() - 1.0) * TAU;
+            (v0, v1) = (v0 - turns, v1 - turns);
+            let s = Surface::Torus { origin: z * cz, axis: z, ref_dir: x, major_radius: cr, minor_radius: radius };
+            return (s, sense, Some([v0, v1]));
+        }
+        let (dr, dz) = (rb - ra, zb - za);
+        if self.is_flat() {
+            // The outward normal is (dz, −dr) in (r, z), so it faces down when
+            // the side runs outwards.
+            return (Surface::Plane { origin: z * za, normal: z * -dr.signum() }, true, None);
+        }
+        // A curved surface's normal points away from the axis, and so does the
+        // solid's outside exactly when the side runs upwards.
+        let sense = dz > 0.0;
+        if dr.abs() <= TOLERANCE {
+            let s = Surface::Cylinder { origin: Vec3::new(0.0, 0.0, 0.0), axis: z, ref_dir: x, radius: ra };
+            return (s, sense, Some([za.min(zb), za.max(zb)]));
+        }
+        // The cone's axis points from its narrow end to its wide end, so its
+        // semi-angle is positive: NVIDIA's validator requires (0, π/2)
+        // (BA_515), although the schema allows (−π/2, π/2). v runs from 0 at
+        // the narrow end.
+        let ((r_narrow, z_narrow), z_wide) = if ra < rb { ((ra, za), zb) } else { ((rb, zb), za) };
+        let axis = z * (z_wide - z_narrow).signum();
+        let s = Surface::Cone { origin: z * z_narrow, axis, ref_dir: x, radius: r_narrow, semi_angle: (dr.abs() / dz.abs()).atan() };
+        (s, sense, Some([0.0, dz.abs()]))
+    }
+
+}
+
+impl SweptArc {
+    /// The arc between two points, one or both of them on the axis, that has
+    /// its centre on the axis too. None if they are about level with each
+    /// other.
+    fn to_pole(a: [f64; 2], b: [f64; 2]) -> Option<SweptArc> {
+        let (pole, [r, z]) = if a[0] <= TOLERANCE { (a[1], b) } else { (b[1], a) };
+        let c = (r * r + z * z - pole * pole) / (2.0 * (z - pole));
+        let radius = (pole - c).abs();
+        let angle = |p: [f64; 2]| if p[0] <= TOLERANCE { (p[1] - c).signum() * FRAC_PI_2 } else { (p[1] - c).atan2(p[0]) };
+        (radius < 1e4 * dist_2d(a, b)).then(|| SweptArc { center: [0.0, c], radius, from: angle(a), turn: angle(b) - angle(a) })
+    }
+
+    fn middle(&self) -> [f64; 2] {
+        let angle = self.from + self.turn / 2.0;
+        [self.center[0] + self.radius * angle.cos(), self.center[1] + self.radius * angle.sin()]
+    }
+}
+
+/// Checks a polygon for `Brep::revolve`; see `check_revolve_path`.
 pub fn check_revolve_profile(profile: &[[f64; 2]]) -> Result<(), ProfileError> {
-    let as_xy: Vec<Vec3> = profile.iter().map(|p| Vec3::new(p[0], p[1], 0.0)).collect();
-    if profile.len() < 3 || signed_area_rz(profile).abs() <= TOLERANCE {
+    check_revolve_path(&straight(profile))
+}
+
+/// Checks an outline for `Brep::revolve_path`: it must not cross itself, stay
+/// in the half-plane r ≥ 0, and touch the axis, if at all, along one stretch
+/// of straight sides. A lone point on the axis would pinch the solid; two
+/// separate stretches would enclose a hollow. An arc that ends on the axis
+/// sweeps a pointed tip, as on a bullet, or a dent, unless its centre lies
+/// there too, to about three digits: then it is a smooth dome.
+pub fn check_revolve_path(outline: &[Corner]) -> Result<(), ProfileError> {
+    let ring = Ring::Path(outline.to_vec());
+    if !ring.is_proper() {
         return Err(ProfileError::Degenerate { ring: 0 });
     }
-    if profile.iter().any(|p| p[0] < -TOLERANCE) {
+    if ring.bounds().0[0] < -TOLERANCE {
         return Err(ProfileError::CrossesAxis);
     }
-    if polygon_self_intersects(&as_xy) {
+    if ring::crosses_itself(&ring) {
         return Err(ProfileError::SelfIntersecting { ring: 0 });
     }
-    let n = profile.len();
-    let on = |i: usize| profile[i % n][0] <= TOLERANCE;
-    let axis_edges = (0..n).filter(|&i| on(i) && on(i + 1)).count();
-    // Stretches of consecutive axis edges.
-    let stretches = (0..n).filter(|&i| on(i) && on(i + 1) && !(on(i + n - 1) && on(i))).count();
-    let lone_corner = (0..n).any(|i| on(i) && !on(i + n - 1) && !on(i + 1));
-    if lone_corner || stretches > 1 || (axis_edges == n) {
+    let sides = sweeping_sides(outline);
+    let n = sides.len();
+    let along = |i: usize| sides[i % n].on_axis();
+    let stretches = (0..n).filter(|&i| along(i) && !along(i + n - 1)).count();
+    let lone_corner = (0..n).any(|i| sides[i].a[0] <= TOLERANCE && !along(i) && !along(i + n - 1));
+    // An arc may also touch the axis between its ends, at its innermost point.
+    let grazes = sides.iter().any(|s| {
+        s.a[0] > TOLERANCE && s.b[0] > TOLERANCE && s.arc.is_some_and(|c| {
+            let to_innermost = ((std::f64::consts::PI - c.from) * c.turn.signum()).rem_euclid(TAU);
+            c.center[0] - c.radius <= TOLERANCE && to_innermost < c.turn.abs()
+        })
+    });
+    if lone_corner || grazes || stretches > 1 {
         return Err(ProfileError::TouchesAxisAtPoints);
     }
     Ok(())
@@ -1004,22 +1195,69 @@ pub fn check_revolve_profile(profile: &[[f64; 2]]) -> Result<(), ProfileError> {
 pub enum Ring {
     Polygon(Vec<Vec3>),
     Circle { center: Vec3, radius: f64 },
+    /// Straight sides and circular arcs.
+    Path(Vec<Corner>),
+}
+
+/// A corner of a `Ring::Path`, and how the side from it to the next runs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Corner {
+    pub point: Vec3,
+    /// 0 for a straight side. For an arc, the tangent of a quarter of the
+    /// angle it turns through, positive if it turns left (counter-clockwise
+    /// seen from +Z): ±1 is a half circle. Any arc short of a full circle has
+    /// one, and turning it round only changes the sign.
+    pub bulge: f64,
 }
 
 impl Ring {
+    /// A polygon's or path's corners; None for a circle.
+    pub fn corners(&self) -> Option<Vec<Corner>> {
+        match self {
+            Ring::Polygon(p) => Some(p.iter().map(|&point| Corner { point, bulge: 0.0 }).collect()),
+            Ring::Path(c) => Some(c.clone()),
+            Ring::Circle { .. } => None,
+        }
+    }
+
+    /// The least and greatest (x, y) on it.
+    pub fn bounds(&self) -> ([f64; 2], [f64; 2]) {
+        ring::bounds(self)
+    }
+
+    /// Twice the area inside, positive if it runs counter-clockwise.
+    fn signed_area(&self) -> f64 {
+        match self {
+            Ring::Circle { radius, .. } => TAU * radius * radius,
+            r => ring::signed_area(&r.corners().expect("not a circle")),
+        }
+    }
+
     /// The same ring running counter-clockwise (or clockwise) seen from +Z.
     /// A circle has no stored direction.
     fn oriented(&self, ccw: bool) -> Ring {
         match self {
-            Ring::Polygon(p) if (signed_area_xy(p) > 0.0) != ccw => Ring::Polygon(p.iter().rev().copied().collect()),
-            r => r.clone(),
+            Ring::Circle { .. } => self.clone(),
+            _ if (self.signed_area() > 0.0) == ccw => self.clone(),
+            Ring::Polygon(p) => Ring::Polygon(p.iter().rev().copied().collect()),
+            Ring::Path(c) => {
+                // Corner i keeps its place; the side after it is the one that
+                // came before it.
+                let n = c.len();
+                Ring::Path((0..n).rev().map(|i| Corner { point: c[i].point, bulge: -c[(i + n - 1) % n].bulge }).collect())
+            }
         }
     }
 
-    /// At least 3 points enclosing some area, or a positive radius.
+    /// Some area enclosed by at least 3 points, or 2 if a side is an arc, or
+    /// a positive radius.
     pub fn is_proper(&self) -> bool {
         match self {
-            Ring::Polygon(p) => p.len() >= 3 && signed_area_xy(p).abs() > TOLERANCE,
+            Ring::Polygon(p) => p.len() >= 3 && self.signed_area().abs() > TOLERANCE,
+            Ring::Path(c) => {
+                let side = |i: usize| (c[i].point - c[(i + 1) % c.len()].point).length();
+                c.len() >= 2 && (0..c.len()).all(|i| side(i) > TOLERANCE && c[i].bulge.is_finite()) && self.signed_area().abs() > TOLERANCE
+            }
             Ring::Circle { radius, .. } => *radius > TOLERANCE,
         }
     }
@@ -1028,6 +1266,18 @@ impl Ring {
         match self {
             Ring::Polygon(p) => Ring::Polygon(p.iter().map(|&q| q + d).collect()),
             Ring::Circle { center, radius } => Ring::Circle { center: *center + d, radius: *radius },
+            Ring::Path(c) => Ring::Path(c.iter().map(|c| Corner { point: c.point + d, ..*c }).collect()),
+        }
+    }
+
+    /// Turned by `angle` radians round the origin, counter-clockwise.
+    pub fn turned(&self, angle: f64) -> Ring {
+        let (sin, cos) = angle.sin_cos();
+        let turn = |p: Vec3| Vec3::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos, p.z);
+        match self {
+            Ring::Polygon(p) => Ring::Polygon(p.iter().map(|&q| turn(q)).collect()),
+            Ring::Circle { center, radius } => Ring::Circle { center: turn(*center), radius: *radius },
+            Ring::Path(c) => Ring::Path(c.iter().map(|c| Corner { point: turn(c.point), ..*c }).collect()),
         }
     }
 
@@ -1035,6 +1285,7 @@ impl Ring {
         match self {
             Ring::Polygon(p) => p.iter().map(|q| q.z).collect(),
             Ring::Circle { center, .. } => vec![center.z],
+            Ring::Path(c) => c.iter().map(|c| c.point.z).collect(),
         }
     }
 }
@@ -1050,7 +1301,7 @@ pub struct Profile {
 /// one and 1, 2, … for the holes; `hole` counts holes from 0.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProfileError {
-    /// Fewer than 3 points or no area, or a radius ≤ 0.
+    /// Too few points, a side without length or no area, or a radius ≤ 0.
     Degenerate { ring: usize },
     /// Not all in one plane z = const.
     NotFlat,
@@ -1098,6 +1349,11 @@ impl Profile {
         Profile { outer: self.outer.translated(d), holes: self.holes.iter().map(|h| h.translated(d)).collect() }
     }
 
+    /// Turned by `angle` radians round the origin, counter-clockwise.
+    pub fn turned(&self, angle: f64) -> Profile {
+        Profile { outer: self.outer.turned(angle), holes: self.holes.iter().map(|h| h.turned(angle)).collect() }
+    }
+
     /// Checks that the region is well formed: flat, simple rings, every hole
     /// strictly inside the outer ring and clear of the other holes. Touching
     /// counts as overlapping, since it would make a non-manifold solid.
@@ -1111,113 +1367,23 @@ impl Profile {
             return Err(ProfileError::NotFlat);
         }
         for (ring, r) in rings.iter().enumerate() {
-            if let Ring::Polygon(p) = r
-                && polygon_self_intersects(p)
-            {
+            if ring::crosses_itself(r) {
                 return Err(ProfileError::SelfIntersecting { ring });
             }
         }
         for (hole, h) in self.holes.iter().enumerate() {
-            if !ring_inside(&self.outer, h) {
+            if !ring::is_inside(&self.outer, h) {
                 return Err(ProfileError::HoleNotInside { hole });
             }
         }
         for a in 0..self.holes.len() {
             for b in a + 1..self.holes.len() {
-                if !rings_apart(&self.holes[a], &self.holes[b]) {
+                if !ring::are_apart(&self.holes[a], &self.holes[b]) {
                     return Err(ProfileError::HolesOverlap { a, b });
                 }
             }
         }
         Ok(())
-    }
-}
-
-// Plan-view (XY) tests behind `Profile::validate`.
-
-fn xy(p: Vec3) -> P2 {
-    [p.x, p.y]
-}
-
-fn dist_2d(a: P2, b: P2) -> f64 {
-    (a[0] - b[0]).hypot(a[1] - b[1])
-}
-
-fn edges_2d(p: &[Vec3]) -> impl Iterator<Item = (P2, P2)> + '_ {
-    (0..p.len()).map(move |i| (xy(p[i]), xy(p[(i + 1) % p.len()])))
-}
-
-/// Do segments ab and cd cross or touch?
-fn segments_touch(a: P2, b: P2, c: P2, d: P2) -> bool {
-    let (d1, d2, d3, d4) = (cross2(c, d, a), cross2(c, d, b), cross2(a, b, c), cross2(a, b, d));
-    if d1 * d2 < 0.0 && d3 * d4 < 0.0 {
-        return true;
-    }
-    // p lies on segment qr.
-    let on = |q: P2, r: P2, p: P2, side: f64| {
-        side.abs() <= TOLERANCE
-            && p[0] >= q[0].min(r[0]) - TOLERANCE && p[0] <= q[0].max(r[0]) + TOLERANCE
-            && p[1] >= q[1].min(r[1]) - TOLERANCE && p[1] <= q[1].max(r[1]) + TOLERANCE
-    };
-    on(c, d, a, d1) || on(c, d, b, d2) || on(a, b, c, d3) || on(a, b, d, d4)
-}
-
-fn polygon_self_intersects(p: &[Vec3]) -> bool {
-    let e: Vec<(P2, P2)> = edges_2d(p).collect();
-    let n = e.len();
-    (0..n).any(|i| (i + 2..n).any(|j| !(i == 0 && j == n - 1) && segments_touch(e[i].0, e[i].1, e[j].0, e[j].1)))
-}
-
-fn polygons_touch(p: &[Vec3], q: &[Vec3]) -> bool {
-    edges_2d(p).any(|(a, b)| edges_2d(q).any(|(c, d)| segments_touch(a, b, c, d)))
-}
-
-/// Even–odd ray casting.
-fn point_in_polygon(pt: P2, p: &[Vec3]) -> bool {
-    edges_2d(p).fold(false, |inside, (a, b)| {
-        let crosses = (a[1] > pt[1]) != (b[1] > pt[1]) && pt[0] < a[0] + (pt[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
-        inside != crosses
-    })
-}
-
-/// Distance from `pt` to the nearest edge of the polygon.
-fn distance_to_polygon(pt: P2, p: &[Vec3]) -> f64 {
-    edges_2d(p)
-        .map(|(a, b)| {
-            let ab = [b[0] - a[0], b[1] - a[1]];
-            let t = (((pt[0] - a[0]) * ab[0] + (pt[1] - a[1]) * ab[1]) / (ab[0] * ab[0] + ab[1] * ab[1])).clamp(0.0, 1.0);
-            dist_2d(pt, [a[0] + t * ab[0], a[1] + t * ab[1]])
-        })
-        .fold(f64::INFINITY, f64::min)
-}
-
-/// Is `inner` strictly inside `outer`?
-fn ring_inside(outer: &Ring, inner: &Ring) -> bool {
-    match (outer, inner) {
-        (Ring::Polygon(p), Ring::Polygon(q)) => !polygons_touch(p, q) && point_in_polygon(xy(q[0]), p),
-        (Ring::Polygon(p), Ring::Circle { center, radius }) => {
-            point_in_polygon(xy(*center), p) && distance_to_polygon(xy(*center), p) > *radius
-        }
-        // A disc is convex, so a polygon whose corners are inside it is inside it.
-        (Ring::Circle { center, radius }, Ring::Polygon(q)) => q.iter().all(|v| dist_2d(xy(*v), xy(*center)) < *radius),
-        (Ring::Circle { center: c1, radius: r1 }, Ring::Circle { center: c2, radius: r2 }) => {
-            dist_2d(xy(*c1), xy(*c2)) + r2 < *r1
-        }
-    }
-}
-
-/// Are the regions inside `a` and `b` disjoint, without touching?
-fn rings_apart(a: &Ring, b: &Ring) -> bool {
-    match (a, b) {
-        (Ring::Polygon(p), Ring::Polygon(q)) => {
-            !polygons_touch(p, q) && !point_in_polygon(xy(q[0]), p) && !point_in_polygon(xy(p[0]), q)
-        }
-        (Ring::Polygon(p), Ring::Circle { center, radius }) | (Ring::Circle { center, radius }, Ring::Polygon(p)) => {
-            !point_in_polygon(xy(*center), p) && distance_to_polygon(xy(*center), p) > *radius
-        }
-        (Ring::Circle { center: c1, radius: r1 }, Ring::Circle { center: c2, radius: r2 }) => {
-            dist_2d(xy(*c1), xy(*c2)) > r1 + r2
-        }
     }
 }
 
@@ -1231,14 +1397,6 @@ fn newell_normal(pts: &[Vec3]) -> Vec3 {
         n.z += (a.x - b.x) * (a.y + b.y);
     }
     n.normalize()
-}
-
-/// Twice the signed area of a polygon's projection on XY (positive = CCW).
-fn signed_area_xy(pts: &[Vec3]) -> f64 {
-    (0..pts.len()).map(|i| {
-        let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
-        a.x * b.y - b.x * a.y
-    }).sum()
 }
 
 // ──────────────────────── Parameter space ───────────────────────
@@ -1838,8 +1996,7 @@ impl Brep {
 
     /// Exact axis-aligned bounding box (lo, hi), or None if there are no
     /// vertices. Covers vertices, the bulge of circle edges and the bulge of
-    /// whole turns of surfaces of revolution (a sphere's equator is on no
-    /// edge). A partial turn is covered by sampling its surface.
+    /// surfaces of revolution (a sphere's equator is on no edge).
     pub fn bounding_box(&self) -> Option<(Vec3, Vec3)> {
         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         let mut add = |k: usize, value: f64| {
@@ -1887,44 +2044,41 @@ impl Brep {
         }
         for face in &self.faces {
             let Some((o, a, x)) = face.surface.revolution() else { continue };
-            if face.uv_rect.is_none() {
-                // Only spheres and tori can reach past their edges, where
-                // their normal is along an axis.
+            let whole_turn = face.uv_rect.filter(|[lo, hi]| hi[0] - lo[0] >= TAU - 1e-9);
+            let Some([[_, v0], [_, v1]]) = whole_turn else {
+                // Only spheres and tori can reach past the edges of a part of
+                // a turn, where their normal is along an axis.
                 if !matches!(face.surface, Surface::Sphere { .. } | Surface::Torus { .. }) {
                     continue;
                 }
                 let arcs: Vec<trim::Arc> = std::iter::once(&face.outer).chain(&face.holes).flat_map(|lp| self.arcs(lp)).collect();
                 let arcs = trim::without_seams(&arcs, TOLERANCE);
                 let normal = trim::outward(&face.surface, face.sense);
+                let between = |x: f64, lo: f64, hi: f64| (x - lo).rem_euclid(TAU) <= hi - lo;
+                let on_face = |u: f64, v: f64, p: Vec3| match face.uv_rect {
+                    Some([lo, hi]) => between(u, lo[0], hi[0]) && between(v, lo[1], hi[1]),
+                    None => face.surface.profile(v).0 >= 0.0 && trim::place_among(arcs.iter(), &normal, p, TOLERANCE) == trim::Place::In,
+                };
                 for (k, e) in [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)].into_iter().enumerate() {
                     let (up, out) = (e.dot(a), e - a * e.dot(a));
-                    let turns: Vec<f64> = if out.length() < 1e-9 {
-                        (0..256).map(|i| i as f64 * TAU / 256.0).collect()
-                    } else {
-                        vec![out.dot(a.cross(x)).atan2(out.dot(x))]
+                    let turns: Vec<f64> = match face.uv_rect {
+                        _ if out.length() >= 1e-9 => vec![out.dot(a.cross(x)).atan2(out.dot(x))],
+                        Some([lo, hi]) => vec![(lo[0] + hi[0]) / 2.0],
+                        None => (0..256).map(|i| i as f64 * TAU / 256.0).collect(),
                     };
                     for u in turns.iter().flat_map(|u| [*u, u + std::f64::consts::PI]) {
                         let r = x * u.cos() + a.cross(x) * u.sin();
                         let v = up.atan2(e.dot(r));
                         for v in [v, v + std::f64::consts::PI] {
                             let p = face.surface.point_at(u, v);
-                            if trim::place_among(arcs.iter(), &normal, p, TOLERANCE) == trim::Place::In {
+                            if on_face(u, v, p) {
                                 add(k, c(p, k));
                             }
                         }
                     }
                 }
                 continue;
-            }
-            let [[u0, v0], [u1, v1]] = self.face_rect(face);
-            if u1 - u0 < TAU - 1e-9 {
-                for p in self.tessellate_face_grid(face) {
-                    for k in 0..3 {
-                        add(k, c(p, k));
-                    }
-                }
-                continue;
-            }
+            };
             for k in 0..3 {
                 // Over a full turn, coordinate k spans o_k + h·a_k ± ρ·w with
                 // w = √(1 − a_k²). For a sphere or torus these are
@@ -1943,16 +2097,6 @@ impl Brep {
             }
         }
         (lo[0] <= hi[0]).then(|| (Vec3::new(lo[0], lo[1], lo[2]), Vec3::new(hi[0], hi[1], hi[2])))
-    }
-
-    /// Grid points of a curved face, for bounding a partial turn.
-    fn tessellate_face_grid(&self, face: &Face) -> Vec<Vec3> {
-        let [[u0, v0], [u1, v1]] = self.face_rect(face);
-        let (nu, nv) = (segments_for(u1 - u0), segments_for(v1 - v0).max(4));
-        (0..=nu)
-            .flat_map(|i| (0..=nv).map(move |j| (i, j)))
-            .map(|(i, j)| face.surface.point_at(u0 + (u1 - u0) * i as f64 / nu as f64, v0 + (v1 - v0) * j as f64 / nv as f64))
-            .collect()
     }
 
     /// ASCII STL export of the tessellation.
@@ -2313,7 +2457,7 @@ mod tests {
         ];
         for (name, p) in profiles {
             let full = Brep::revolve(p);
-            let profile_area = signed_area_rz(p).abs() / 2.0;
+            let profile_area = ring::signed_area(&straight(p)).abs() / 2.0;
             for degrees in [1.0, 90.0, 180.0, 200.0, 359.0] {
                 let angle = f64::to_radians(degrees);
                 let part = Brep::revolve_part(p, angle);
@@ -2327,6 +2471,29 @@ mod tests {
                 let (_, mesh_volume) = mesh_area_volume(&part);
                 assert!(approx_rel(mesh_volume, part.volume(), 5e-3), "{name} {degrees}: mesh {mesh_volume}, exact {}", part.volume());
             }
+        }
+    }
+
+    #[test]
+    fn mirror_images_are_valid_and_the_same_size() {
+        let v = Vec3::new;
+        let mut solids: Vec<Brep> = turned_shapes().into_iter().flat_map(|(_, p)| [Brep::revolve_path(&p), Brep::revolve_path_part(&p, 2.0)]).collect();
+        let pipe = Brep::make_cylinder(v(0.0, 0.0, -9.0), 2.0, 18.0);
+        let branch = Brep::make_cylinder(v(0.0, 0.0, 0.0), 1.2, 9.0).rotated(v(0.0, 0.0, 0.0), v(0.3, 1.0, 0.0), 1.1);
+        solids.push(pipe.boolean(&branch, BooleanOp::Union).unwrap());
+        solids.push(Brep::make_torus(v(1.0, 2.0, 3.0), 5.0, 1.0));
+        for s in solids {
+            let m = s.mirrored(v(1.0, 0.0, 0.5), v(1.0, 2.0, -0.5));
+            assert_eq!(m.validate(), Ok(()));
+            assert!(approx_rel(m.volume(), s.volume(), 1e-9) && approx_rel(m.surface_area(), s.surface_area(), 1e-9));
+            // Twice mirrored, it is where it was; and once is usable.
+            let back = m.mirrored(v(1.0, 0.0, 0.5), v(1.0, 2.0, -0.5));
+            let ((a, b), (c, d)) = (s.bounding_box().unwrap(), back.bounding_box().unwrap());
+            assert!((a - c).length() + (b - d).length() < 1e-9);
+            let (lo, hi) = m.bounding_box().unwrap();
+            let half = Brep::make_box(lo - v(1.0, 1.0, 1.0), hi.x - lo.x + 2.0, hi.y - lo.y + 2.0, (hi.z - lo.z) * 0.47 + 1.0);
+            let (cut, rest) = (m.boolean(&half, BooleanOp::Intersection).unwrap(), m.boolean(&half, BooleanOp::Difference).unwrap());
+            assert!(approx_rel(cut.volume() + rest.volume(), s.volume(), 1e-7));
         }
     }
 
@@ -2488,6 +2655,124 @@ mod tests {
     }
 
     #[test]
+    fn a_path_with_arcs_extrudes_to_exact_values() {
+        let c = |x: f64, y: f64, bulge: f64| Corner { point: Vec3::new(x, y, 0.0), bulge };
+        let q = (PI / 8.0).tan(); // a quarter turn
+        // (corners, area, length of the outline)
+        let cases: [(&str, Vec<Corner>, f64, f64); 6] = [
+            ("slot", vec![c(0., 0., 0.), c(6., 0., 1.), c(6., 4., 0.), c(0., 4., 1.)], 24. + 4. * PI, 12. + 4. * PI),
+            ("half disc", vec![c(0., 0., 0.), c(4., 0., 1.)], 2. * PI, 4. + 2. * PI),
+            ("two halves of a disc", vec![c(0., 0., 1.), c(4., 0., 1.)], 4. * PI, 4. * PI),
+            ("bite out of a square", vec![c(0., 0., 0.), c(4., 0., 0.), c(4., 4., -q), c(0., 4., 0.)], 20. - 2. * PI, 12. + 2.0_f64.sqrt() * PI),
+            ("three quarters", vec![c(3., 0., (3. * PI / 8.).tan()), c(0., -3., 0.), c(0., 0., 0.)], 27. * PI / 4., 6. + 4.5 * PI),
+            ("one rounded corner", vec![c(0., 0., 0.), c(3., 0., q), c(4., 1., 0.), c(4., 4., 0.), c(0., 4., 0.)], 15. + PI / 4., 14. + PI / 2.),
+        ];
+        let (cos, sin) = (0.7_f64.cos(), 0.7_f64.sin());
+        for (name, corners, area, length) in cases {
+            // Either way round, and turned, so that no arc starts at angle 0.
+            let turned = corners.iter().map(|k| c(k.point.x * cos - k.point.y * sin + 9., k.point.x * sin + k.point.y * cos, k.bulge)).collect();
+            let reversed = Ring::Path(corners.clone()).oriented(false);
+            assert!(approx(Ring::Path(corners.clone()).signed_area(), 2.0 * area) && approx(reversed.signed_area(), -2.0 * area), "{name}");
+            for ring in [Ring::Path(corners), Ring::Path(turned), reversed] {
+                let ([x0, y0], [x1, y1]) = ring.bounds();
+                let (lo, hi) = Brep::extrude(&Profile::new(ring.clone()), 2.5).bounding_box().unwrap();
+                assert!(approx(x0, lo.x) && approx(y0, lo.y) && approx(x1, hi.x) && approx(y1, hi.y), "{name}");
+                let solid = Profile::new(ring.clone());
+                assert_eq!(solid.validate(), Ok(()), "{name}");
+                let b = Brep::extrude(&solid, 2.5);
+                assert_eq!(b.validate(), Ok(()), "{name}");
+                assert_eq!(b.genus(), Some(0));
+                assert!(approx(b.volume(), area * 2.5), "{name}: {} vs {}", b.volume(), area * 2.5);
+                assert!(approx(b.surface_area(), 2.0 * area + 2.5 * length), "{name}");
+                let (mesh_area, mesh_volume) = mesh_area_volume(&b);
+                assert!(approx_rel(mesh_area, b.surface_area(), 0.005) && approx_rel(mesh_volume, b.volume(), 0.005), "{name}");
+                // As a hole: its walls face the other way.
+                let plate = Profile { outer: circle(5.0, 2.0, 20.0), holes: vec![ring] };
+                assert_eq!(plate.validate(), Ok(()), "{name}");
+                let b = Brep::extrude(&plate, 2.5);
+                assert_eq!(b.validate(), Ok(()), "{name} as a hole");
+                assert_eq!(b.genus(), Some(1));
+                assert!(approx(b.volume(), (400.0 * PI - area) * 2.5), "{name} as a hole: {}", b.volume());
+            }
+        }
+    }
+
+    #[test]
+    fn booleans_work_on_extruded_arcs() {
+        let c = |x: f64, y: f64, bulge: f64| Corner { point: Vec3::new(x, y, 0.0), bulge };
+        let q = (PI / 8.0).tan();
+        // A slot whose round ends are two quarters each, and half a disc.
+        let slot = Ring::Path(vec![c(0., 0., 0.), c(6., 0., q), c(8., 2., q), c(6., 4., 0.), c(0., 4., q), c(-2., 2., q)]);
+        let slot = Brep::extrude(&Profile::new(slot), 3.0);
+        let area = 24.0 + 4.0 * PI;
+        assert!(approx(slot.volume(), 3.0 * area));
+        let cylinder = |x: f64, r: f64, z: f64, h: f64| Brep::make_cylinder(Vec3::new(x, 2.0, z), r, h);
+        let cuts = [
+            ("hole in the round end", slot.boolean(&cylinder(6.0, 1.0, -1.0, 5.0), BooleanOp::Difference), 3.0 * (area - PI)),
+            ("boss flush with the round end", slot.boolean(&cylinder(6.0, 2.0, 1.0, 4.0), BooleanOp::Union), 3.0 * area + 2.0 * 4.0 * PI),
+            ("the round end alone", slot.boolean(&cylinder(6.0, 2.0, 0.0, 3.0), BooleanOp::Intersection), 3.0 * 4.0 * PI),
+            ("cut across an arc", slot.boolean(&Brep::make_box(Vec3::new(-9.0, 2.0, -1.0), 30.0, 30.0, 9.0), BooleanOp::Difference), 1.5 * area),
+            ("pocket", slot.boolean(&slot.translated(Vec3::new(0.0, 0.0, 2.0)), BooleanOp::Difference), 2.0 * area),
+        ];
+        for (name, result, volume) in cuts {
+            let b = result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(b.validate(), Ok(()), "{name}");
+            assert!(approx(b.volume(), volume), "{name}: {} vs {volume}", b.volume());
+        }
+    }
+
+    #[test]
+    fn profile_validation_understands_arcs() {
+        let c = |x: f64, y: f64, bulge: f64| Corner { point: Vec3::new(x, y, 0.0), bulge };
+        let path = |p: &[Corner]| Profile::new(Ring::Path(p.to_vec())).validate();
+        let crosses = Err(ProfileError::SelfIntersecting { ring: 0 });
+        // A side bending in as far as the opposite one, and almost as far.
+        let dented = |depth: f64| path(&[c(0., 0., 0.), c(4., 0., 0.), c(4., 1., depth / -2.0), c(0., 1., 0.)]);
+        assert_eq!(dented(-0.5), Ok(()));
+        assert_eq!((dented(0.99), dented(1.0), dented(1.5)), (Ok(()), crosses.clone(), crosses.clone()));
+        // An arc that cuts back through the side before it.
+        assert_eq!(path(&[c(0., 0., 0.), c(4., 0., -3.0), c(3., 1., 0.), c(0., 3., 0.)]), crosses);
+        // A side that runs back along the one before it.
+        let spike = [c(0., 0., 0.), c(4., 0., 0.), c(1., 0., 0.), c(1., 2., 0.)];
+        assert_eq!(path(&spike), crosses);
+        assert_eq!(path(&[c(0., 0., 0.), c(4., 0., 0.)]), Err(ProfileError::Degenerate { ring: 0 }));
+        assert_eq!(path(&[c(0., 0., 0.), c(0., 0., 1.), c(4., 0., 0.)]), Err(ProfileError::Degenerate { ring: 0 }));
+
+        // Holes in half a disc of radius 4 that stands on y = 0.
+        let half = |holes: Vec<Ring>| Profile { outer: Ring::Path(vec![c(-4., 0., 0.), c(4., 0., 1.)]), holes }.validate();
+        let outside = Err(ProfileError::HoleNotInside { hole: 0 });
+        assert_eq!(half(vec![circle(0.0, 2.0, 1.5)]), Ok(()));
+        for hole in [circle(0.0, 1.0, 1.0), circle(0.0, 3.0, 1.0), circle(3.5, 3.5, 0.2), circle(0.0, -2.0, 1.0), circle(3.0, 1.5, 1.0)] {
+            assert_eq!(half(vec![hole.clone()]), outside, "{hole:?}");
+        }
+        // Two holes, one lying in the other's bay without touching it.
+        let moon = Ring::Path(vec![c(-3., 1., 0.8), c(-3., 2., 0.)]);
+        let bay = Ring::Path(vec![c(-1., 0.5, 1.0), c(-1., 3.5, -0.8)]);
+        assert_eq!(half(vec![bay.clone(), circle(-1.0, 2.0, 0.2)]), Ok(()));
+        assert_eq!(half(vec![bay, circle(0.3, 2.0, 0.2)]), Err(ProfileError::HolesOverlap { a: 0, b: 1 }));
+        assert_eq!(half(vec![moon, circle(-2.9, 1.5, 0.05)]), Err(ProfileError::HolesOverlap { a: 0, b: 1 }));
+    }
+
+    #[test]
+    fn points_level_with_corners_and_chords_are_told_apart() {
+        // The test point of a hole lies on the chord of an arc, or level with
+        // a corner: easy to count twice or not at all.
+        let c = |x: f64, y: f64, bulge: f64| Corner { point: Vec3::new(x, y, 0.0), bulge };
+        for turn in 0..8 {
+            let (sin, cos) = (turn as f64 * PI / 4.0).sin_cos();
+            let at = |x: f64, y: f64| (x * cos - y * sin, x * sin + y * cos);
+            let k = |x: f64, y: f64, bulge| c(at(x, y).0, at(x, y).1, bulge);
+            let outer = Ring::Path(vec![k(-4., 0., 1.), k(4., 0., 1.)]);
+            let bent = Ring::Path(vec![k(-4., 0., -0.5), k(4., 0., 1.)]); // its lower side bends up to y = 2
+            // Circles whose first point is (0, 0), then (0, 3).
+            let hole = |y: f64| circle(at(0., y).0 - 0.25, at(0., y).1, 0.25);
+            assert_eq!(Profile { outer: outer.clone(), holes: vec![hole(0.)] }.validate(), Ok(()), "{turn}");
+            assert!(Profile { outer: bent.clone(), holes: vec![hole(0.)] }.validate().is_err(), "{turn}");
+            assert_eq!(Profile { outer: bent, holes: vec![hole(3.)] }.validate(), Ok(()), "{turn}");
+        }
+    }
+
+    #[test]
     fn profile_validation_rejects_bad_rings() {
         let p = |x, y| Vec3::new(x, y, 0.0);
         // Lopsided, so its two lobes do not cancel to zero area.
@@ -2565,6 +2850,200 @@ mod tests {
             assert!(approx(b.volume(), pappus_volume(p)), "{p:?}: {} vs {}", b.volume(), pappus_volume(p));
             let (area, vol) = mesh_area_volume(&b);
             assert!(approx_rel(area, b.surface_area(), 0.003) && approx_rel(vol, b.volume(), 0.003), "{p:?}");
+        }
+    }
+
+    /// Corners (r, z, bulge) of an outline to revolve.
+    fn outline(corners: &[[f64; 3]]) -> Vec<Corner> {
+        corners.iter().map(|c| Corner { point: Vec3::new(c[0], c[1], 0.0), bulge: c[2] }).collect()
+    }
+
+    /// The bulge of a quarter circle.
+    const QUARTER: f64 = std::f64::consts::SQRT_2 - 1.0;
+
+    /// Outlines with arcs, by the kind of surface they sweep.
+    fn turned_shapes() -> Vec<(&'static str, Vec<Corner>)> {
+        // 30 high and bulging by 1: its centre is about 93 beyond the axis.
+        let barrel = 1.0 / 15.0;
+        let shapes: Vec<(&str, Vec<[f64; 3]>)> = vec![
+            ("ball", vec![[0.0, -3.0, 1.0], [0.0, 3.0, 0.0]]),
+            ("dome", vec![[0.0, 0.0, 0.0], [5.0, 0.0, QUARTER], [0.0, 5.0, 0.0]]),
+            ("bowl", vec![[0.0, 0.0, 0.0], [6.0, 0.0, 0.0], [6.0, 5.0, 0.0], [4.0, 5.0, -QUARTER], [0.0, 1.0, 0.0]]),
+            ("shell of half a ball", vec![[0.0, -5.0, QUARTER], [5.0, 0.0, 0.0], [4.0, 0.0, -QUARTER], [0.0, -4.0, 0.0]]),
+            ("disc with a round rim", vec![[0.0, 0.0, 0.0], [10.0, 0.0, 1.0], [10.0, 4.0, 0.0], [0.0, 4.0, 0.0]]),
+            // The rim's circle has its centre at r = 4 and a radius of 6.
+            ("knob", vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 3.0, QUARTER], [4.0, 9.0, 0.0], [0.0, 9.0, 0.0]]),
+            ("barrel", vec![[0.0, 0.0, 0.0], [20.0, 0.0, barrel], [20.0, 30.0, 0.0], [0.0, 30.0, 0.0]]),
+            // Rounder ones: the centre 21 beyond the axis, and 3.75 before it.
+            ("round barrel", vec![[0.0, 0.0, 0.0], [15.0, 0.0, 0.2], [15.0, 30.0, 0.0], [0.0, 30.0, 0.0]]),
+            ("apple", vec![[0.0, 0.0, 0.0], [15.0, 0.0, 0.5], [15.0, 30.0, 0.0], [0.0, 30.0, 0.0]]),
+            ("barrel with a bore", vec![[18.0, 0.0, 0.0], [20.0, 0.0, barrel], [20.0, 30.0, 0.0], [18.0, 30.0, -barrel]]),
+            ("waist", vec![[0.0, 0.0, 0.0], [8.0, 0.0, -0.5], [8.0, 12.0, 0.0], [0.0, 12.0, 0.0]]),
+            ("pulley", vec![[2.0, 0.0, 0.0], [9.0, 0.0, 0.0], [9.0, 1.0, -1.0], [9.0, 5.0, 0.0], [9.0, 6.0, 0.0], [2.0, 6.0, 0.0]]),
+            ("ring of two arcs", vec![[6.0, 1.0, 1.0], [4.0, 1.0, 1.0]]),
+            ("lens ring", vec![[5.0, -2.0, 0.3], [5.0, 2.0, 0.3]]),
+            ("bullet", vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [5.0, 10.0, 0.15], [0.0, 22.0, 0.0]]),
+            ("hollow bullet", vec![[4.0, 0.0, 0.0], [5.0, 0.0, 0.15], [0.0, 16.0, 0.0], [0.0, 14.0, -0.15]]),
+            ("spindle", vec![[0.0, -6.0, 0.3], [0.0, 6.0, 0.0]]),
+            ("dented apple", vec![[0.0, -3.0, 1.4], [0.0, 3.0, 0.0]]),
+            ("spike", vec![[0.0, 0.0, 0.0], [6.0, 0.0, -0.15], [0.0, 15.0, 0.0]]),
+            (
+                "bottle",
+                vec![[0.0, 0.0, 0.0], [8.0, 0.0, QUARTER], [10.0, 2.0, 0.0], [10.0, 20.0, QUARTER], [6.0, 24.0, -QUARTER], [3.0, 27.0, 0.0], [3.0, 33.0, 0.0], [0.0, 33.0, 0.0]],
+            ),
+        ];
+        shapes.into_iter().map(|(name, c)| (name, outline(&c))).collect()
+    }
+
+    /// Volume, area of the surface swept and area of an outline, from many
+    /// short straight sides: good to about 1e-9 of the size.
+    fn by_slicing(c: &[Corner]) -> (f64, f64, f64) {
+        let (mut volume, mut area, mut flat) = (0.0, 0.0, 0.0);
+        for (i, from) in c.iter().enumerate() {
+            let (a, b) = (from.point, c[(i + 1) % c.len()].point);
+            let n = if from.bulge == 0.0 { 1 } else { 20_000 };
+            let at = |k: usize| {
+                let t = k as f64 / n as f64;
+                if from.bulge == 0.0 {
+                    return a + (b - a) * t;
+                }
+                let (o, _) = ring::arc_circle(a, b, from.bulge);
+                let (s, turn) = (a - o, 4.0 * from.bulge.atan() * t);
+                o + Vec3::new(s.x * turn.cos() - s.y * turn.sin(), s.x * turn.sin() + s.y * turn.cos(), 0.0)
+            };
+            for k in 0..n {
+                let (p, q) = (at(k), at(k + 1));
+                volume += (q.y - p.y) * (p.x * p.x + p.x * q.x + q.x * q.x) * PI / 3.0;
+                area += PI * (p.x + q.x) * (q - p).length();
+                flat += (p.x * q.y - q.x * p.y) / 2.0;
+            }
+        }
+        (volume.abs(), area, flat.abs())
+    }
+
+    #[test]
+    fn revolved_arcs_have_known_values() {
+        let shapes = turned_shapes();
+        let solid = |name: &str| Brep::revolve_path(&shapes.iter().find(|s| s.0 == name).unwrap().1);
+        // The ball is the one `make_sphere` builds.
+        let ball = solid("ball");
+        assert_eq!(ball.counts(), (2, 1, 1));
+        assert!(approx(ball.volume(), 36.0 * PI) && approx(ball.surface_area(), 36.0 * PI));
+        let dome = solid("dome");
+        assert_eq!(dome.counts(), (2, 2, 2));
+        assert!(approx(dome.volume(), 250.0 / 3.0 * PI) && approx(dome.surface_area(), 75.0 * PI));
+        // Pappus: a half disc of radius 2 beside a disc; its centre of area is
+        // 4r/3π from its straight side.
+        let half_disc = 2.0 * PI * (10.0 + 8.0 / (3.0 * PI)) * 2.0 * PI;
+        assert!(approx(solid("disc with a round rim").volume(), 400.0 * PI + half_disc));
+        // The knob: a cylinder, a smaller one and a revolved quarter disc.
+        let quarter = 2.0 * PI * (4.0 + 24.0 / (3.0 * PI)) * 9.0 * PI;
+        assert!(approx(solid("knob").volume(), 300.0 * PI + 96.0 * PI + quarter));
+        // Two half circles make the torus of one circle.
+        let ring = solid("ring of two arcs");
+        assert!(approx(ring.volume(), 2.0 * PI * PI * 5.0) && approx(ring.surface_area(), 4.0 * PI * PI * 5.0));
+        assert_eq!(ring.genus(), Some(1));
+    }
+
+    #[test]
+    fn revolved_arcs_are_valid_and_match_slicing() {
+        for (name, c) in turned_shapes() {
+            let (volume, swept, flat) = by_slicing(&c);
+            let full = Brep::revolve_path(&c);
+            full.validate().unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(full.genus(), Some(if c.iter().any(|c| c.point.x == 0.0) { 0 } else { 1 }), "{name}");
+            assert!(approx_rel(full.volume(), volume, 1e-7), "{name}: {} not {volume}", full.volume());
+            assert!(approx_rel(full.surface_area(), swept, 1e-7), "{name}: {} not {swept}", full.surface_area());
+            // Drawn the other way round it is the same solid.
+            let back = Brep::revolve_path(&Ring::Path(c.clone()).oriented(false).corners().unwrap());
+            assert!(approx_rel(back.volume(), full.volume(), 1e-12), "{name}");
+            let mut solids = vec![(full.clone(), 1.0)];
+            for degrees in [20.0, 90.0, 300.0] {
+                let angle = f64::to_radians(degrees);
+                let part = Brep::revolve_path_part(&c, angle);
+                part.validate().unwrap_or_else(|e| panic!("{name} {degrees}: {e:?}"));
+                assert_eq!(part.genus(), Some(0), "{name} {degrees}");
+                assert!(approx_rel(part.volume(), full.volume() * angle / TAU, 1e-11), "{name} {degrees}: {}", part.volume());
+                let area = full.surface_area() * angle / TAU + 2.0 * flat;
+                assert!(approx_rel(part.surface_area(), area, 1e-7), "{name} {degrees}: {} not {area}", part.surface_area());
+                solids.push((part, angle / TAU));
+            }
+            for (b, share) in solids {
+                // The mesh is closed, faces out and fills the same box.
+                let (_, mesh_volume) = mesh_area_volume(&b);
+                assert!(approx_rel(mesh_volume, b.volume(), 2e-2), "{name} {share}: mesh {mesh_volume}, exact {}", b.volume());
+                let (lo, hi) = b.bounding_box().unwrap();
+                let size = (hi - lo).length();
+                let points: Vec<Vec3> = b.tessellate().into_iter().flatten().collect();
+                for f in [|p: Vec3| p.x, |p: Vec3| p.y, |p: Vec3| p.z] {
+                    let (low, high) = points.iter().map(|&p| f(p)).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x), h.max(x)));
+                    assert!(f(lo) <= low + 1e-9 && f(hi) >= high - 1e-9, "{name} {share}: the mesh sticks out");
+                    assert!(f(lo) > low - 5e-3 * size && f(hi) < high + 5e-3 * size, "{name} {share}: the box is too large");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn booleans_work_on_revolved_arcs() {
+        use BooleanOp::*;
+        let wide = 60.0;
+        for (name, c) in turned_shapes() {
+            for (part, a) in [("whole", Brep::revolve_path(&c)), ("part", Brep::revolve_path_part(&c, 4.0))] {
+                let (lo, hi) = a.bounding_box().unwrap();
+                let (mid, size) = ((lo + hi) * 0.5, (hi - lo).length());
+                let tools = [
+                    ("level cut", Brep::make_box(Vec3::new(-wide, -wide, mid.z + 0.07 * size), 2.0 * wide, 2.0 * wide, wide)),
+                    ("cut through the axis", Brep::make_box(Vec3::new(-wide, 0.0, -wide), 2.0 * wide, wide, 2.0 * wide)),
+                    ("cut beside the axis", Brep::make_box(Vec3::new(-wide, 0.11 * size, -wide), 2.0 * wide, wide, 2.0 * wide)),
+                    ("hole on the axis", Brep::make_cylinder(Vec3::new(0.0, 0.0, -wide), 0.08 * size, 2.0 * wide)),
+                    ("hole beside the axis", Brep::make_cylinder(Vec3::new(0.21 * size, 0.03 * size, -wide), 0.05 * size, 2.0 * wide)),
+                    (
+                        "hole from the side",
+                        Brep::make_cylinder(Vec3::new(0.013 * size, mid.z + 0.02 * size, -wide), 0.06 * size, 2.0 * wide).rotated(
+                            Vec3::new(0.0, 0.0, 0.0),
+                            Vec3::new(1.0, 0.0, 0.0),
+                            FRAC_PI_2,
+                        ),
+                    ),
+                    ("ball", Brep::make_sphere(Vec3::new(0.3 * size, 0.1 * size, mid.z), 0.15 * size)),
+                ];
+                for (tool, b) in tools {
+                    let run = |op| a.boolean(&b, op).unwrap_or_else(|e| panic!("{name} {part}, {tool}, {op:?}: {e}"));
+                    let [cut, common, both] = [Difference, Intersection, Union].map(run);
+                    for s in [&cut, &common, &both] {
+                        assert_eq!(s.validate(), Ok(()), "{name} {part}, {tool}");
+                    }
+                    let near = |x: f64, y: f64| (x - y).abs() < 1e-7 * a.volume();
+                    assert!(near(cut.volume() + common.volume(), a.volume()), "{name} {part}, {tool}: {} + {} not {}", cut.volume(), common.volume(), a.volume());
+                    assert!((both.volume() - cut.volume() - b.volume()).abs() < 1e-9 * b.volume(), "{name} {part}, {tool}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn revolve_outline_check_understands_arcs() {
+        let check = |c: &[[f64; 3]]| check_revolve_path(&outline(c));
+        for (name, c) in turned_shapes() {
+            assert_eq!(check_revolve_path(&c), Ok(()), "{name}");
+        }
+        // An arc that bulges across the axis between corners that do not.
+        assert_eq!(check(&[[3.0, 4.0, 1.0], [3.0, -4.0, 0.0]]), Err(ProfileError::CrossesAxis));
+        // One that just reaches it, and one that stops short.
+        assert_eq!(check(&[[4.0, 4.0, 1.0], [4.0, -4.0, 0.0]]), Err(ProfileError::TouchesAxisAtPoints));
+        assert_eq!(check(&[[4.1, 4.0, 1.0], [4.1, -4.0, 0.0]]), Ok(()));
+        // Two arcs that meet on the axis.
+        assert_eq!(check(&[[0.0, 0.0, 0.2], [5.0, 0.0, 0.2]]), Err(ProfileError::TouchesAxisAtPoints));
+        // A dome arrives at the axis square to it: its centre lies there.
+        let c = 3.0 - (64.0 + 9.0) / 6.0;
+        let bulge = ((8.0_f64).atan2(-c) / 4.0).tan();
+        // Rounded to three digits it is taken as that arc, exactly.
+        for off in [1e-9, -1e-3, 1e-3] {
+            let dome = outline(&[[0.0, 0.0, 0.0], [8.0, 0.0, bulge + off], [0.0, 3.0, 0.0]]);
+            let cap = PI * 9.0 * (3.0 * (3.0 - c) - 3.0) / 3.0;
+            let solid = Brep::revolve_path(&dome);
+            assert!(solid.validate().is_ok() && approx(solid.volume(), cap), "{off}: {} not {cap}", solid.volume());
         }
     }
 

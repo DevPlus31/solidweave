@@ -24,8 +24,8 @@ pub(crate) struct Arc {
 }
 
 /// The point of an arc nearest to another point.
-struct Nearest {
-    t: f64,
+pub(crate) struct Nearest {
+    pub t: f64,
     distance: f64,
     /// It is one of the arc's ends.
     at_end: bool,
@@ -42,7 +42,7 @@ impl Arc {
     pub fn reversed(&self) -> Arc {
         Arc { forward: !self.forward, ..self.clone() }
     }
-    fn direction_at(&self, t: f64) -> Vec3 {
+    pub(crate) fn direction_at(&self, t: f64) -> Vec3 {
         let d = self.curve.derivative_at(t).normalize();
         if self.forward { d } else { -d }
     }
@@ -55,7 +55,7 @@ impl Arc {
         matches!(self.curve, Curve::Line { .. } | Curve::Circle { .. })
     }
 
-    fn nearest(&self, p: Vec3) -> Nearest {
+    pub(crate) fn nearest(&self, p: Vec3) -> Nearest {
         let gap = |t: f64| (self.curve.point_at(t) - p).length();
         let end = || {
             let (a, b) = (gap(self.t0), gap(self.t1));
@@ -688,7 +688,8 @@ pub(crate) fn unroll(s: &Surface, ccw: bool, arcs: &[Arc]) -> Option<Vec<Strand>
         if at_apex(s, from[1]) && at_apex(s, to[1]) {
             // Round the inside of the corner: on the left at the low end of v.
             let low = match s {
-                Surface::Sphere { .. } => from[1] < 0.0,
+                // A torus has a tip at both ends of v, like a sphere's poles.
+                Surface::Sphere { .. } | Surface::Torus { .. } => from[1] - (from[1] / TAU).round() * TAU < 0.0,
                 _ => true,
             };
             let by = (to[0] - from[0]).rem_euclid(TAU);
@@ -1058,6 +1059,10 @@ fn seam(s: &Surface, sense: bool, k: usize, x: f64, arcs: &[Arc], other: Option<
         Surface::Cone { radius, semi_angle, .. } => stops.push(-radius / semi_angle.tan() * rate),
         _ => {}
     }
+    // A torus's profile circle may go on past the axis, where it is not on the
+    // surface.
+    let tip = s.tip_angle().filter(|_| k == 0);
+    stops.extend(tip.into_iter().flat_map(|v| [-v, v]));
     for a in arcs {
         for p in [a.point(0.0), a.point(1.0)] {
             if curve.distance(p) <= 4.0 * tol {
@@ -1107,6 +1112,7 @@ fn seam(s: &Surface, sense: bool, k: usize, x: f64, arcs: &[Arc], other: Option<
     stops
         .windows(2)
         .map(|w| Arc { curve: curve.clone(), t0: w[0], t1: w[1], forward: true })
+        .filter(|a| tip.is_none() || s.distance(a.point(0.5)) <= 10.0 * tol)
         .filter(|a| {
             // The place nearest the middle that is clear of the outline.
             let places = [0.5, 0.41, 0.63, 0.27, 0.78].map(|f| place_among(arcs.iter(), &normal, a.point(f), tol));
@@ -1127,8 +1133,8 @@ pub(crate) fn inner_points(s: &Surface, sense: bool, loops: &[Vec<Arc>], tol: f6
         let left = normal(m).cross(a.direction(0.5));
         for step in [1.0, 0.5, 0.25, 0.1, 0.03, 0.01, 0.001, 1e-4] {
             let [u, v] = s.uv_of(m + left * (step * size));
-            if matches!(s, Surface::Cone { .. }) && s.profile(v).0 <= tol {
-                continue; // past the tip, on the mirror cone
+            if (matches!(s, Surface::Cone { .. }) || s.reaches_axis()) && s.profile(v).0 <= tol {
+                continue; // past the tip, on the surface's mirror image
             }
             let p = s.point_at(u, v);
             if place_among(arcs.iter(), &normal, p, 10.0 * tol) == Place::In {

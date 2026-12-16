@@ -48,3 +48,7 @@ mini_brep, node_graph and cad_app contain no NVIDIA code. Where mini_brep
 shares conventions with the BrepArray schema and SMLib (curve and surface
 parameterisations, closed edges, seams, the topology of spheres and tori), it
 does so for compatibility.
+
+node_graph/fonts/Hack-Regular.ttf is the typeface Hack, (c) its authors, under
+the MIT and Bitstream Vera licences; see node_graph/fonts/LICENSE-Hack.txt. It
+is built into every program that uses node_graph.

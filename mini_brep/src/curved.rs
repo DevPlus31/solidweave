@@ -111,7 +111,7 @@ fn place_in_arcs<'a>(arcs: impl Iterator<Item = &'a Arc> + Clone, n: Vec3, p: Ve
 // ──────────────────────────── Patches ───────────────────────────
 
 #[derive(Debug, Clone)]
-enum Patch {
+pub(crate) enum Patch {
     /// `normal` points out of the solid; the loops run counter-clockwise
     /// round it, holes clockwise.
     Flat { origin: Vec3, normal: Vec3, loops: Vec<Vec<Arc>> },
@@ -180,8 +180,11 @@ impl Patch {
     }
 
     /// Where `p`, a point of the patch's surface, lies relative to the patch.
-    fn place(&self, p: Vec3, tol: f64) -> Place {
+    pub(crate) fn place(&self, p: Vec3, tol: f64) -> Place {
         match self {
+            // Round a torus that reaches its axis, curves such as the circles
+            // of its profile go on past the axis, where they leave it.
+            Patch::Curved { surface, .. } | Patch::Trimmed { surface, .. } if surface.reaches_axis() && surface.distance(p) > 10.0 * tol => Place::Out,
             Patch::Flat { normal, loops, .. } => place_in_arcs(loops.iter().flatten(), *normal, p, tol),
             Patch::Trimmed { surface, sense, edges, .. } => place_among(edges.iter(), &outward(surface, *sense), p, tol),
             Patch::Curved { surface, rect: [lo, hi], .. } => {
@@ -247,7 +250,33 @@ impl Patch {
     }
 }
 
-fn patches(b: &Brep) -> Vec<Patch> {
+/// The lines, circles and ellipses in which two surfaces cross; empty if they
+/// do not, or in something else.
+pub(crate) fn curves_where(a: &Surface, b: &Surface, tol: f64) -> Vec<Curve> {
+    if let Meet::Cross(curves, _) = meet(a, b, tol) { curves } else { Vec::new() }
+}
+
+/// The patches that arcs, each with the region to its left, bound on a
+/// surface; the whole of a ball or ring if there are none. None if the arcs do
+/// not close.
+pub(crate) fn wall_patches(s: &Surface, sense: bool, arcs: &[Arc], tol: f64) -> Option<Vec<Patch>> {
+    if arcs.is_empty() {
+        let rect = match s {
+            Surface::Sphere { .. } => [[0.0, -FRAC_PI_2], [TAU, FRAC_PI_2]],
+            Surface::Torus { .. } => [[0.0; 2], [TAU; 2]],
+            _ => return None,
+        };
+        return Some(vec![Patch::Curved { surface: s.clone(), sense, rect }]);
+    }
+    let (surface, faces) = faces_on(s, sense, arcs, tol)?;
+    let patch = |loops: Outline| match surface {
+        Surface::Plane { origin, normal } => Patch::Flat { origin, normal: if sense { normal } else { -normal }, loops },
+        _ => Patch::trimmed(surface.clone(), sense, loops, tol),
+    };
+    Some(faces.into_iter().map(patch).collect())
+}
+
+pub(crate) fn patches(b: &Brep) -> Vec<Patch> {
     b.faces
         .iter()
         .map(|f| {
@@ -562,10 +591,11 @@ fn plane_meet(plane: &Surface, t: &Surface, tol: f64) -> Meet {
                 if h.abs() > minor_radius + tol {
                     Meet::Apart
                 } else if h.abs() > minor_radius - tol {
-                    Meet::Touch(at(major_radius))
+                    if major_radius > tol { Meet::Touch(at(major_radius)) } else { Meet::Apart }
                 } else {
                     let half = (minor_radius * minor_radius - h * h).sqrt();
-                    cross(vec![at(major_radius - half), at(major_radius + half)])
+                    let circles: Vec<Curve> = [major_radius - half, major_radius + half].into_iter().filter(|&rho| rho > tol).map(at).collect();
+                    if circles.is_empty() { Meet::Apart } else { cross(circles) }
                 }
             }
             _ => {
@@ -771,7 +801,7 @@ fn ray_hits(s: &Surface, p: Vec3, d: Vec3, lo: f64, hi: f64) -> Vec<f64> {
             // (|q|² + R² − r²)² = 4 R² ρ²
             let m = [sq[0] + big * big - r * r, sq[1], sq[2]];
             let f = 4.0 * big * big;
-            roots(
+            let mut t = roots(
                 &[
                     m[0] * m[0] - f * rho2[0],
                     2.0 * m[0] * m[1] - f * rho2[1],
@@ -781,7 +811,10 @@ fn ray_hits(s: &Surface, p: Vec3, d: Vec3, lo: f64, hi: f64) -> Vec<f64> {
                 ],
                 lo,
                 hi,
-            )
+            );
+            // Squaring adds the tube's other side of the axis: ρ < 0.
+            t.retain(|t| (m[0] + (m[1] + m[2] * t) * t) * big > 0.0);
+            t
         }
         Surface::Plane { .. } => unreachable!(),
     }
@@ -873,6 +906,21 @@ fn whole(c: &Curve, outline: &[Vec3]) -> Arc {
     Arc { curve: c.clone(), t0, t1, forward: true }
 }
 
+/// What of a cut can matter: a line only as far as the patch it comes from
+/// reaches. A detailed solid has hundreds of faces, and lines that ran on
+/// would cross each other at tens of thousands of points where nothing is.
+/// None if it does not reach `outline` at all.
+fn cut_arc(c: &Curve, outline: &[Vec3], from: &Patch, tol: f64) -> Option<Arc> {
+    let mut arc = whole(c, outline);
+    if let Curve::Line { .. } = c {
+        let samples = from.samples();
+        let (lo, hi) = samples.iter().map(|&p| c.param_of(p)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| (lo.min(t), hi.max(t)));
+        let more = 0.1 * (hi - lo) + 2.0 * Extent::around(&samples, tol).slack + 100.0 * tol;
+        (arc.t0, arc.t1) = (arc.t0.max(lo - more), arc.t1.min(hi + more));
+    }
+    (arc.t1 > arc.t0).then_some(arc)
+}
+
 /// Cuts a flat patch into the cells its boundary and the other solid's faces
 /// make of it, all of them lines and circles. `cuts` are whole curves, each with the patch of `other` it
 /// comes from; `same` lists the patches of `other` in the same plane.
@@ -890,9 +938,8 @@ fn cut_flat(patch: &Patch, cuts: &[(Curve, usize)], same: &[usize], other: &[Pat
     let boundary: Vec<&Arc> = loops.iter().flatten().collect();
     let outline = patch.samples();
 
-    let whole = |c: &Curve| whole(c, &outline);
     // (arc, the patch of `other` it lies on, and whether on its outline)
-    let mut cutting: Vec<(Arc, usize, bool)> = cuts.iter().map(|(c, g)| (whole(c), *g, false)).collect();
+    let mut cutting: Vec<(Arc, usize, bool)> = cuts.iter().filter_map(|(c, g)| Some((cut_arc(c, &outline, &other[*g], tol)?, *g, false))).collect();
     for &g in same {
         let Patch::Flat { loops, .. } = &other[g] else { unreachable!() };
         cutting.extend(loops.iter().flatten().map(|a| (a.clone(), g, true)));
@@ -903,16 +950,23 @@ fn cut_flat(patch: &Patch, cuts: &[(Curve, usize)], same: &[usize], other: &[Pat
 
     // Every point where something may start, stop or cross.
     let mut points = Weld::new(tol);
-    let curves: Vec<Flat2> = boundary.iter().map(|a| flat(&a.curve)).chain(cutting.iter().map(|c| flat(&c.0.curve))).collect();
-    for a in boundary.iter().copied().chain(cutting.iter().map(|c| &c.0)) {
+    let all: Vec<&Arc> = boundary.iter().copied().chain(cutting.iter().map(|c| &c.0)).collect();
+    let curves: Vec<Flat2> = all.iter().map(|a| flat(&a.curve)).collect();
+    for a in &all {
         points.id(a.point(0.0));
         points.id(a.point(1.0));
     }
+    let reaches = |a: &Arc, p: Vec3| match a.curve {
+        Curve::Line { .. } => (a.t0 - 10.0 * tol..=a.t1 + 10.0 * tol).contains(&a.curve.param_of(p)),
+        _ => true,
+    };
     for i in 0..curves.len() {
         for j in i.max(boundary.len() - 1) + 1..curves.len() {
             if let Meet2::At(p, _) = meet_2d(curves[i], curves[j], tol) {
-                for q in p {
-                    points.id(*origin + x * q[0] + y * q[1]);
+                for q in p.into_iter().map(|q| *origin + x * q[0] + y * q[1]) {
+                    if reaches(all[i], q) && reaches(all[j], q) {
+                        points.id(q);
+                    }
                 }
             }
         }
@@ -996,7 +1050,8 @@ fn cut_any(patch: &Patch, cuts: &[(Curve, usize)], knots: &[Vec3], same: &[usize
             }
         }
     }
-    let mut cutting: Vec<(Arc, usize, bool)> = cuts.iter().map(|(c, g)| (whole(c, &patch.samples()), *g, false)).collect();
+    let outline = patch.samples();
+    let mut cutting: Vec<(Arc, usize, bool)> = cuts.iter().filter_map(|(c, g)| Some((cut_arc(c, &outline, &other[*g], tol)?, *g, false))).collect();
     for (i, g) in other.iter().enumerate().filter(|(i, _)| near[*i]) {
         for a in g.edges(tol) {
             for p in pierce(&a, &surface, tol).into_iter().chain([a.point(0.0), a.point(1.0)]) {
@@ -1727,7 +1782,7 @@ pub(crate) fn boolean(a: &Brep, b: &Brep, op: BooleanOp, boxes: &[(Vec3, Vec3)],
 }
 
 /// Builds a solid from patches that together close it.
-fn sew(kept: Vec<Patch>, tol: f64) -> Result<Brep, BooleanError> {
+pub(crate) fn sew(kept: Vec<Patch>, tol: f64) -> Result<Brep, BooleanError> {
     // Patches of one surface facing the same way belong together.
     struct Plane {
         origin: Vec3,
@@ -1943,7 +1998,7 @@ fn pinch(b: &Brep) -> Option<Vec3> {
 /// A rectangle with rounding removed where it matters: v exactly at a pole,
 /// and u in −2π..2π, starting below zero if it would pass 2π (SMLib refuses
 /// angles above a full turn).
-fn tidy([mut lo, mut hi]: Rect) -> Rect {
+pub(crate) fn tidy([mut lo, mut hi]: Rect) -> Rect {
     let turns = ((hi[0] / TAU - 1e-12).ceil() - 1.0) * TAU;
     lo[0] -= turns;
     hi[0] -= turns;
@@ -2203,12 +2258,32 @@ mod tests {
     fn random_solid(r: &mut Random) -> Brep {
         let (x, y, z) = (r.half(-2, 2), r.half(-2, 2), r.half(-2, 2));
         let size = |r: &mut Random| r.half(1, 4);
-        match r.below(7) {
+        match r.below(8) {
             0 | 1 => Brep::make_box(v(x, y, z), size(r), size(r), size(r)),
             2 => rod(x, y, z, size(r) / 2.0, size(r)),
             3 => rod(x, y, z - 4.0, 0.15 + 0.1 * size(r), 8.0),
             4 => Brep::make_sphere(v(x, y, z), size(r) / 2.0),
             5 => Brep::make_torus(v(0.0, 0.0, z), 2.0 + size(r) / 2.0, 1.0),
+            6 => {
+                // With an arc up its side, bulging out or in, so that its
+                // centre may lie on either side of the axis, and a rounded rim.
+                let (wide, high) = (size(r) + 1.0, size(r));
+                let corner = |x: f64, y: f64, bulge: f64| crate::Corner { point: v(x, y, 0.0), bulge };
+                let side = [-0.2, 0.1, 0.3, 0.6][r.below(4) as usize];
+                let rim = [0.0, 2f64.sqrt() - 1.0][r.below(2) as usize];
+                let inner = [0.0, 0.5][r.below(2) as usize];
+                let outline = [
+                    corner(inner, 0.0, 0.0),
+                    corner(wide, 0.0, side),
+                    corner(wide, high, rim),
+                    corner(wide - 1.0, high + 1.0, 0.0),
+                    corner(inner, high + 1.0, 0.0),
+                ];
+                match r.below(4) {
+                    0 => Brep::revolve_path_part(&outline, FRAC_PI_2 * (1 + r.below(3)) as f64),
+                    _ => Brep::revolve_path(&outline),
+                }
+            }
             _ => {
                 let profile = [[0.5, 0.0], [size(r), 0.0], [1.0, size(r)], [0.5, 1.0]];
                 match r.below(4) {

@@ -11,18 +11,34 @@
 
 use crate::document::{Positions, graph_text};
 use node_graph::Graph;
+use node_graph::text::lines_with_part;
 use std::collections::{BTreeMap, VecDeque};
 
 /// Each node's line of the text form, by node id. `to_text` orders lines by
 /// dependency, with ties broken by the order wires were made in, so equal
 /// graphs can print differently; sorted by id they cannot.
 fn lines(text: &str) -> BTreeMap<usize, &str> {
-    text.lines().filter_map(|l| Some((l.split_once('=')?.0.trim().strip_prefix('n')?.parse().ok()?, l))).collect()
+    let nodes = lines_with_part(text).filter(|l| l.0.is_none());
+    nodes.filter_map(|(_, l)| Some((l.split_once('=')?.0.trim().strip_prefix('n')?.parse().ok()?, l))).collect()
 }
 
-/// The graph's text with its lines in node id order.
+/// The definition of each part, by name.
+fn parts(text: &str) -> BTreeMap<&str, String> {
+    let mut out: BTreeMap<&str, String> = BTreeMap::new();
+    for (name, line) in lines_with_part(text).filter_map(|(p, l)| Some((p?, l))) {
+        let block = out.entry(name).or_default();
+        block.push_str(line);
+        block.push('\n');
+    }
+    out
+}
+
+/// The graph's text with its parts in order of name, then its nodes in order
+/// of id.
 fn canonical(graph: &Graph) -> String {
-    lines(&graph_text(graph)).values().flat_map(|l| [*l, "\n"]).collect()
+    let text = graph_text(graph);
+    let nodes: String = lines(&text).values().flat_map(|l| [*l, "\n"]).collect();
+    parts(&text).into_values().collect::<String>() + &nodes
 }
 
 /// 64-bit FNV-1a. Written out because std's hasher may change between Rust
@@ -34,8 +50,18 @@ fn hash(text: &str) -> String {
 
 /// What differs between two graph texts, node by node.
 fn diff(old: &str, new: &str) -> String {
-    let (old, new) = (lines(old), lines(new));
     let mut out = String::new();
+    let (before, after) = (parts(old), parts(new));
+    for name in before.keys().filter(|n| !after.contains_key(*n)) {
+        out.push_str(&format!("  removed part {name}\n"));
+    }
+    for (name, block) in &after {
+        match before.get(name) {
+            Some(b) if b == block => {}
+            was => out.push_str(&format!("  {}\n{block}", if was.is_some() { "changed part, now:" } else { "added" })),
+        }
+    }
+    let (old, new) = (lines(old), lines(new));
     for (id, line) in &old {
         match new.get(id) {
             None => out.push_str(&format!("  removed {line}\n")),
@@ -143,6 +169,24 @@ mod tests {
         ];
         assert_eq!(r.diff(&a, &b).unwrap().lines().collect::<Vec<_>>(), expected);
         assert_eq!(r.diff("unknown", &b), None);
+    }
+
+    #[test]
+    fn parts_count_and_their_nodes_are_not_the_graphs() {
+        let part = "part Ball\n  n0 = Slider(name=\"size\", value=2, range=1..9)\n  n1 = Sphere(x=0, y=0, z=0, radius=n0.N)\nend\n";
+        let with = format!("{part}{TEXT}");
+        assert_ne!(revision(&with), revision(TEXT));
+        assert_ne!(revision(&with), revision(&with.replace("value=2", "value=3")));
+        assert_eq!(lines(&with).len(), 3);
+        let d = diff(&with, &with.replace("value=2", "value=3"));
+        assert!(d.starts_with("  changed part, now:\npart Ball\n") && d.contains("value=3") && !d.contains("n2"), "{d}");
+        assert_eq!(diff(&with, TEXT), "  removed part Ball\n");
+        // Nor do they get places on the canvas.
+        let g = Graph::from_text(&with).unwrap();
+        let at = Positions::from([(NodeId(0), [5.0, 6.0])]);
+        let text = crate::document::save_text(&g, &at);
+        assert_eq!(text.matches("# @").count(), 1, "{text}");
+        assert_eq!(crate::document::load_text(&text).unwrap().1, at);
     }
 
     #[test]

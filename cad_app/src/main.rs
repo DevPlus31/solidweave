@@ -2,6 +2,7 @@
 //! `cad_app [FILE.swv]` opens a graph file, and follows changes to it.
 
 mod app;
+mod background;
 mod editor;
 mod viewport;
 

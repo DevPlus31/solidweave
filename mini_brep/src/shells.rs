@@ -76,6 +76,30 @@ impl Brep {
     /// A solid of some of the shells, with only the entities they use.
     fn extract(&self, shells: &[usize]) -> Brep {
         let mut out = Brep::new();
+        self.copy_shells(shells, &mut out);
+        out
+    }
+
+    /// The solid with those hollows filled whose corners are all `new`.
+    pub(crate) fn without_hollows(self, new: impl Fn(Vec3) -> bool) -> Brep {
+        let filled = |s: &Shell| {
+            let mut corners = s.faces.iter().flat_map(|f| &self.faces[f.0].outer.coedges).map(|c| self.point(self.edges[c.edge.0].start));
+            corners.all(&new) && self.shell_volume(s) < 0.0
+        };
+        let keep: Vec<usize> = (0..self.shells.len()).filter(|&s| !filled(&self.shells[s])).collect();
+        if keep.len() == self.shells.len() { self } else { self.extract(&keep) }
+    }
+
+    /// Solids that do not touch or overlap, as one of separate pieces.
+    pub(crate) fn gathered(solids: &[&Brep]) -> Brep {
+        let mut out = Brep::new();
+        for b in solids {
+            b.copy_shells(&(0..b.shells.len()).collect::<Vec<_>>(), &mut out);
+        }
+        out
+    }
+
+    fn copy_shells(&self, shells: &[usize], out: &mut Brep) {
         let mut vertices: HashMap<VertexId, VertexId> = HashMap::new();
         let mut edges: HashMap<EdgeId, EdgeId> = HashMap::new();
         for &s in shells {
@@ -102,7 +126,6 @@ impl Brep {
             }
             out.add_shell(faces);
         }
-        out
     }
 }
 

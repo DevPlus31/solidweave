@@ -251,7 +251,7 @@ impl Server {
         let graph = Graph::from_text(text)?;
         let mut positions = layout.clone();
         for (&node, &at) in &self.positions {
-            let name = |g: &Graph| g.node_type(node).map(|t| t.name());
+            let name = |g: &Graph| g.node_type(node).map(|t| t.name().to_string());
             if name(&graph).is_some() && name(&graph) == name(&self.graph) {
                 positions.insert(node, at);
             }
@@ -464,7 +464,7 @@ mod tests {
         assert_eq!(s.handle(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })), None);
         let list = s.handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["write_graph", "patch", "add_node", "remove_node", "connect", "set_input", "disconnect", "set_slider", "set_name", "check", "get_graph", "inspect", "check_fit", "render", "restore", "open", "guide", "export"]);
+        assert_eq!(names, ["write_graph", "patch", "define_part", "remove_part", "find_slider", "add_node", "remove_node", "connect", "set_input", "disconnect", "set_slider", "set_name", "check", "get_graph", "inspect", "check_fit", "render", "restore", "open", "guide", "export"]);
         assert!(list["result"]["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["type"] == "object"));
         let unknown = s.handle(&json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" })).unwrap();
         assert_eq!(unknown["error"]["code"], -32601);
@@ -495,6 +495,34 @@ mod tests {
         assert!(ok, "{text}");
         let breps = usd_brep::BrepArray::read_bytes(&std::fs::read(&usdc_path).unwrap()).unwrap();
         assert!(usd_brep::validate(&breps[0]).is_empty());
+    }
+
+    #[test]
+    fn parts_and_goals_are_edits_like_any_other() {
+        let path = temp_file("parts");
+        let mut s = Server::default();
+        call(&mut s, "open", json!({ "path": path }));
+        let body = "n0 = Slider(name=\"side\", value=5, range=1..50)\nn1 = Rectangle(x=n0.N, y=n0.N)\nn2 = Extrude(profile=n1.R, height=2)";
+        let (ok, text) = call(&mut s, "define_part", json!({ "name": "Foot", "about": "a square foot", "text": body }));
+        assert!(ok && text.contains("defined Foot(side: Number = 5) -> S: Solid") && text.contains("(saved to"), "{text}");
+        let ops = json!([
+            { "op": "add_node", "type": "Slider", "as": "s" }, { "op": "set_slider", "node": "s", "value": 10, "min": 2, "max": 40 },
+            { "op": "add_node", "type": "Foot", "as": "f" }, { "op": "connect", "from": "s.N", "to": "f.side" },
+            { "op": "add_node", "type": "Volume", "as": "v" }, { "op": "connect", "from": "f.S", "to": "v.solid" },
+        ]);
+        let (ok, text) = call(&mut s, "patch", json!({ "ops": ops }));
+        assert!(ok && text.contains("NEW: n1 Foot: solid, volume 200,"), "{text}");
+        let (ok, text) = call(&mut s, "find_slider", json!({ "slider": "n0", "measure": "n2.V", "target": 288 }));
+        assert!(ok && text.contains("set n0 Slider to 12 (was 10)") && text.contains("volume 288, was 200"), "{text}");
+        // A new definition reaches every use, and the file has it all.
+        let before = s.shown.clone();
+        let (ok, text) = call(&mut s, "define_part", json!({ "name": "Foot", "text": body.replace("height=2", "height=3") }));
+        assert!(ok && text.contains("volume 432, was 288"), "{text}");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("part Foot\n  n0 = Slider("));
+        let (ok, text) = call(&mut s, "restore", json!({ "revision": before }));
+        assert!(ok && text.contains("volume 288, was 432") && text.contains("changed part, now:"), "{text}");
+        let (ok, text) = call(&mut s, "remove_part", json!({ "name": "Foot" }));
+        assert!(!ok && text.contains("remove the nodes that use it first"), "{text}");
     }
 
     #[test]
